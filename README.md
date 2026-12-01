@@ -15,22 +15,16 @@ FP8, and its decisions stay about as close to the unquantized model as before.
 
 ## Speed
 
-The server's own time per request (`runtime_ms`), medians, with its defaults:
+How many times faster than the checkpoint's own engine on the same card:
 
-| Request | H100 | RTX 4090 | A40 | RTX PRO 2000 |
-| --- | ---: | ---: | ---: | ---: |
-| Short text, 54 tokens | 3 ms | 3 ms | 9 ms | 7 ms |
-| Text, 829 tokens | 8 ms | 13 ms | 32 ms | 32 ms |
-| Text, 3,187 tokens | 20 ms | 45 ms | 108 ms | 116 ms |
-| Text, 12,568 tokens | 80 ms | 210 ms | 450 ms | 642 ms |
-| Picture, 512×384 | 13.5 ms | 12 ms | 25 ms | 24 ms |
-| Picture, 1920×1080 | 44 ms | 62 ms | 152 ms | 156 ms |
+| | H100 | RTX 4090 | A40 | RTX PRO 2000 |
+| --- | :---: | :---: | :---: | :---: |
+| Short text | **7.3×**<br><sub>22 → 3 ms</sub> | **4.7×**<br><sub>14 → 3 ms</sub> | **3.9×**<br><sub>35 → 9 ms</sub> | **8.1×**<br><sub>57 → 7 ms</sub> |
+| Text, 3,000 words | **2.2×**<br><sub>44 → 20 ms</sub> | **2.0×**<br><sub>92 → 45 ms</sub> | **1.6×**<br><sub>177 → 108 ms</sub> | **3.5×**<br><sub>402 → 115 ms</sub> |
+| Text, 12,000 words | **2.2×**<br><sub>178 → 80 ms</sub> | **2.2×**<br><sub>470 → 210 ms</sub> | **1.6×**<br><sub>722 → 450 ms</sub> | **3.0×**<br><sub>1,916 → 637 ms</sub> |
+| Picture, 1920×1080 | **2.4×**<br><sub>106 → 44 ms</sub> | **2.2×**<br><sub>134 → 62 ms</sub> | **1.6×**<br><sub>236 → 152 ms</sub> | **2.2×**<br><sub>334 → 152 ms</sub> |
 
-The A40 has no FP8, so the server runs BF16 there; the RTX PRO 2000 is a 70 W card. Short requests read every
-weight once or wait on the CPU that launches the kernels; long ones are compute-bound. On an H100,
-`--graph-max-tokens 4097` with graph buckets up to 4096 makes texts above 512 tokens another 18–30% faster. The
-chart above is the RTX PRO 2000 against the checkpoint's engine with FP8. Every measurement:
-[results/gpus.md](results/gpus.md) and [results/benchmark.md](results/benchmark.md).
+On the RTX PRO 2000 against the engine with FP8, as in the chart. All runs: [results/gpus.md](results/gpus.md).
 
 ## Decisions
 

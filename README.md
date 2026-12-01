@@ -5,37 +5,32 @@ checkpoint's own `trust_remote_code` model and engine, so prompts, picture proce
 the checkpoint's. It replaces what the profile showed was slow.
 
 d1 answers typed questions about a text or a picture in one forward pass (`noul`, `choice`, `score`, span reads),
-with nothing decoded. This server spends 2–8× less time on them than the checkpoint's engine with FP8 (a short text:
-14× less at the client), and its decisions stay about as close to the unquantized model as before.
+with nothing decoded. This server spends 2–8× less time on them than the checkpoint's engine with FP8, and its
+decisions stay about as close to the unquantized model as before.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <img src="docs/speed-light.svg" width="820" alt="How many times sooner the answer arrives than with the checkpoint's engine with FP8: short text 14.5 times (107 to 7.4 ms), 829 tokens 3.9 times, 3,187 tokens 3.9 times, 12,568 tokens 3.1 times, 4 texts at once 2.1 times, a 1920 by 1080 picture 2.5 times.">
+  <img src="docs/speed-light.svg" width="820" alt="How many times faster than the checkpoint's engine with FP8, the server's own time: short text 8.1 times (57 to 7 ms), 829 tokens 2.4 times, 3,187 tokens 3.5 times, 12,568 tokens 3.0 times, a 1920 by 1080 picture 2.2 times.">
 </picture>
 
 ## Speed
 
-NVIDIA RTX PRO 2000 Blackwell (16 GB, 70 W), both servers measured with the same scripts in one session. "Before" is
-the checkpoint's engine with torchao FP8 per tensor, not compiled, behind a server that collects batches for 8 ms.
-Server: the server's own `runtime_ms`; client: until the client has the answer. Medians.
+NVIDIA RTX PRO 2000 Blackwell (16 GB, 70 W), both measured with the same scripts in one session. "Before" is the
+checkpoint's engine with torchao FP8 per tensor, not compiled. The server's own `runtime_ms`, medians.
 
-| Request | Before, server | Before, client | d1-serve-fast, server | d1-serve-fast, client |
-| --- | ---: | ---: | ---: | ---: |
-| Short text, 54 tokens | 57 ms | 107 ms | **7 ms** | **7.4 ms** |
-| Text, 829 tokens | 79 ms | 128 ms | **33 ms** | **33 ms** |
-| Text, 3,187 tokens | 402 ms | 453 ms | **115 ms** | **116 ms** |
-| Text, 12,568 tokens | 1.92 s | 1.97 s | **0.64 s** | **0.64 s** |
-| 2 short texts at once, until both answered | | 55 ms | | **16 ms** |
-| 4 short texts at once | | 51 ms | | **24 ms** |
-| 8 short texts at once | | 119 ms | | **45 ms** |
-| Picture, 512×384 | 68 ms | | **23 ms** | |
-| Picture, 1280×720 | 164 ms | | **83 ms** | |
-| Picture, 1920×1080 | 334 ms | | **152 ms** | |
-| Picture, 2400×1600 | 352 ms | | **160 ms** | |
+| Request | Before | d1-serve-fast |
+| --- | ---: | ---: |
+| Short text, 54 tokens | 57 ms | **7 ms** |
+| Text, 829 tokens | 79 ms | **32.5 ms** |
+| Text, 3,187 tokens | 402 ms | **115 ms** |
+| Text, 12,568 tokens | 1.92 s | **0.64 s** |
+| Picture, 512×384 | 68 ms | **23 ms** |
+| Picture, 1280×720 | 164 ms | **83 ms** |
+| Picture, 1920×1080 | 334 ms | **152 ms** |
+| Picture, 2400×1600 | 352 ms | **160 ms** |
 
 Short requests read every weight once and run close to the card's memory bandwidth. Long ones hold the card at its
-70 W power cap, where the matmuls run at about 1.6 GHz. Requests at once vary from round to round with the order they
-arrive in (8 at once: 37–50 ms over 20 rounds). Full tables, history and method:
+70 W power cap, where the matmuls run at about 1.6 GHz. Full tables, history and method:
 [results/benchmark.md](results/benchmark.md).
 
 ## Decisions

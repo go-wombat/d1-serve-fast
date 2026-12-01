@@ -1,5 +1,5 @@
-"""The README's speed chart, from the scored runs in results/runs: for each kind of request, how many times sooner the
-client has the answer than with the checkpoint's engine. Writes docs/speed-light.svg and docs/speed-dark.svg.
+"""The README's speed chart, from the scored runs in results/runs: for each kind of request, how many times less time
+the server spends on it than the checkpoint's engine. Writes docs/speed-light.svg and docs/speed-dark.svg.
 python docs/make_chart.py"""
 import json
 import statistics
@@ -20,38 +20,36 @@ def rows():
     out = []
     for words, label in (("5", "Short text, 54 tokens"), ("750", "Text, 829 tokens"), ("3000", "Text, 3,187 tokens"),
                          ("12000", "Text, 12,568 tokens")):
-        out.append((label, before["speed"][words]["wall_ms"], after["speed"][words]["wall_ms"]))
-    out.append(("4 texts at once", before["burst"]["4"]["median_ms"], after["burst"]["4"]["median_ms"]))
+        out.append((label, before["speed"][words]["runtime_ms"], after["speed"][words]["runtime_ms"]))
 
     def picture(name):
         runs = list(json.load(open(RUNS / f"{name}.pictures.json")).values())[1:]
-        return statistics.median(v["wall_ms"] for v in runs if v["size"] == [1920, 1080])
+        return statistics.median(v["runtime_ms"] for v in runs if v["size"] == [1920, 1080])
 
     out.append(("Picture, 1920×1080", picture("original"), picture("d1-serve-fast")))
     return out
 
 
 def ms(v):
-    return f"{v / 1000:.2f} s" if v >= 1000 else f"{v:.0f} ms" if v >= 20 else f"{v:.1f} ms"
+    return f"{v / 1000:.2f} s" if v >= 1000 else f"{v:.0f} ms" if v >= 100 or v == int(v) else f"{v:.1f} ms"
 
 
 def svg(theme, data):
     c = THEMES[theme]
     width, left, right, top, row = 820, 200, 610, 92, 42
     height = top + row * len(data) + 34
-    top_x = 16
+    top_x = 9
     x = lambda v: left + (right - left) * v / top_x  # noqa: E731
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
            f'role="img" aria-labelledby="t d" font-family="{FONT}">',
-           '<title id="t">d1-serve-fast: how many times sooner the answer arrives</title>',
+           '<title id="t">d1-serve-fast: how many times faster</title>',
            '<desc id="d">' + "; ".join(f"{label}: {b / a:.1f} times faster, {ms(b)} before, {ms(a)} now"
                                        for label, b, a in data) + "</desc>",
            f'<rect width="{width}" height="{height}" fill="{c["bg"]}"/>',
-           f'<text x="24" y="36" font-size="20" font-weight="600" fill="{c["text"]}">How many times sooner the answer '
-           f'arrives</text>',
+           f'<text x="24" y="36" font-size="20" font-weight="600" fill="{c["text"]}">How many times faster</text>',
            f'<text x="24" y="60" font-size="13" fill="{c["muted"]}">d1-serve-fast against the checkpoint\'s engine '
-           f'with FP8, time until the client has the answer, RTX PRO 2000 Blackwell (70 W)</text>']
-    for t in (1, 5, 10, 15):
+           f'with FP8, the server\'s own time, RTX PRO 2000 Blackwell (70 W)</text>']
+    for t in (1, 2, 4, 6, 8):
         out.append(f'<line x1="{x(t):.1f}" y1="{top - 10}" x2="{x(t):.1f}" y2="{top + row * len(data) - 8}" '
                    f'stroke="{c["grid"]}" stroke-width="1"/>')
         out.append(f'<text x="{x(t):.1f}" y="{top + row * len(data) + 10}" font-size="12" fill="{c["muted"]}" '

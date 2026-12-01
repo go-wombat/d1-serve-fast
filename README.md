@@ -11,8 +11,12 @@ decisions only where the model itself is close to 0.5.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <img src="docs/speed-light.svg" width="820" alt="How many times sooner the answer arrives than with the checkpoint's own engine on an RTX PRO 2000: short text 2.4 times (18.1 to 7.4 ms), 829 tokens 2.5 times, 3,187 tokens 3.0 times, 12,568 tokens 2.6 times, 4 texts at once 2.3 times, a 1920 by 1080 picture 2.1 times.">
+  <img src="docs/speed-light.svg" width="820" alt="How many times sooner the answer arrives than with the checkpoint's engine with FP8: short text 14.5 times (107 to 7.4 ms), 829 tokens 3.9 times, 3,187 tokens 3.9 times, 12,568 tokens 3.1 times, 4 texts at once 2.1 times, a 1920 by 1080 picture 2.5 times.">
 </picture>
+
+The chart is the RTX PRO 2000 against the engine it replaced there: the checkpoint's engine with FP8, behind a server
+that collected batches for 8 ms ([results/benchmark.md](results/benchmark.md)). The tables below compare every GPU
+with the checkpoint's own engine as it ships.
 
 ## Speed
 

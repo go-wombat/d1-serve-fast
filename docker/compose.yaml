@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    image: d1-serve-fast:0.1.0
+    image: d1-serve-fast:0.1.1
     ports:
       - "127.0.0.1:8080:8080"
     volumes:

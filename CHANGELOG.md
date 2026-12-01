@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 — 2026-12-01
+
+- `--quant` lowered to what the GPU runs: BF16 below compute capability 8.9, a scale per tensor where torch has no
+  rowwise FP8 matmul; clear errors for `--fp4` without Blackwell and the FP8 experiments without Ada.
+- `--max-batch`, `--graph-buckets` and `--cpu-threads` instead of constants tuned on one card.
+- The README's speed chart (`docs/make_chart.py`, from `results/runs`).
+
 ## 0.1.0 — 2026-12-01
 
 First release, as run on an RTX PRO 2000 Blackwell.

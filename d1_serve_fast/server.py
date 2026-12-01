@@ -27,7 +27,6 @@ import time
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MAX_BATCH_SIZE = 4
 SHARED_INPUT = {"Lfm3Attention": ("q_proj", "k_proj", "v_proj", "gate_proj"), "Lfm3MLP": ("w1", "w3"),
                 "Lfm3VlVisionAttention": ("q_proj", "k_proj", "v_proj"), "Lfm3VlMLP": ("w1", "w3")}
 # picture sizes the warm-up sends: one per size class the vision tower and the language model compile for
@@ -41,12 +40,14 @@ def warm_text(words: int) -> str:
     return " ".join(WARM_WORDS[i % len(WARM_WORDS)] for i in range(words)) + "."
 
 
-RESIZE_BANDS = ThreadPoolExecutor(4, thread_name_prefix='d1-resize')
+RESIZE_THREADS = 4  # set from --cpu-threads
+RESIZE_BANDS = None
 
 
 def banded_cap_pixels(image, max_pixels: int):
-    """d1's `media.cap_pixels` (at most `max_pixels`, bicubic) as four bands resized on threads, each from the whole
-    picture through PIL's `box`: 17 against 5 ms at 1920x1080; a few values in millions differ by one level."""
+    """d1's `media.cap_pixels` (at most `max_pixels`, bicubic) as bands resized on threads (`--cpu-threads`), each from
+    the whole picture through PIL's `box`: 17 against 5 ms at 1920x1080 on four; a few values in millions differ by
+    one level."""
     import math
     from PIL import Image
     image = image.convert('RGB') if hasattr(image, 'convert') else image
@@ -56,14 +57,15 @@ def banded_cap_pixels(image, max_pixels: int):
     scale = math.sqrt(max_pixels / (w * h))
     ow, oh = max(1, int(w * scale)), max(1, int(h * scale))
     sy = h / oh
-    edges = [round(oh * i / 4) for i in range(5)]
+    bands = RESIZE_THREADS
+    edges = [round(oh * i / bands) for i in range(bands + 1)]
 
     def band(i):
         y0, y1 = edges[i], edges[i + 1]
         return image.resize((ow, y1 - y0), Image.Resampling.BICUBIC, box=(0, y0 * sy, w, y1 * sy))
 
     out = Image.new(image.mode, (ow, oh))
-    for i, part in enumerate(RESIZE_BANDS.map(band, range(4))):
+    for i, part in enumerate(RESIZE_BANDS.map(band, range(bands))):
         out.paste(part, (0, edges[i]))
     return out
 
@@ -75,6 +77,29 @@ def warm_picture(width: int, height: int):
     for y in range(10, height, 40):
         draw.text((10, y), warm_text(12), fill='black')
     return image
+
+
+def choose_quant(requested: str, capability: tuple[int, int], rowwise_ok: bool) -> str:
+    """The FP8 scaling this GPU can run: FP8 needs FP8 tensor cores (compute capability 8.9, Ada, or newer), else
+    BF16; a scale per row needs torch's rowwise FP8 matmul for this GPU, else a scale per tensor."""
+    if requested == 'none' or capability < (8, 9):
+        return 'none'
+    if requested == 'row' and not rowwise_ok:
+        return 'tensor'
+    return requested
+
+
+def fp8_rowwise_works(torch) -> bool:
+    """Whether torch's FP8 matmul with a scale per row runs on this GPU."""
+    try:
+        a = torch.ones(16, 32, device='cuda').to(torch.float8_e4m3fn)
+        b = torch.ones(16, 32, device='cuda').to(torch.float8_e4m3fn)
+        torch._scaled_mm(a, b.t(), torch.ones(16, 1, device='cuda'), torch.ones(1, 16, device='cuda'),
+                         out_dtype=torch.bfloat16)
+        torch.cuda.synchronize()
+        return True
+    except RuntimeError:
+        return False
 
 
 def main():
@@ -94,6 +119,11 @@ def main():
     parser.add_argument('--graphs', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--graph-max-tokens', type=int, default=512)
     parser.add_argument('--batch-wait-ms', type=float, default=0.0)
+    parser.add_argument('--max-batch', type=int, default=4, help='requests answered in one pass, at most')
+    parser.add_argument('--graph-buckets', default='64,128,256,384,512,640,768,896,1024',
+                        help='token lengths of the CUDA graphs; packed requests use any, a lone text those below '
+                             '--graph-max-tokens')
+    parser.add_argument('--cpu-threads', type=int, default=4, help="PyTorch's CPU threads and picture resize threads")
     parser.add_argument('--warm', action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
 
@@ -102,7 +132,22 @@ def main():
     from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerRow, PerTensor, quantize_
     from PIL import Image
 
-    torch.set_num_threads(4)
+    torch.set_num_threads(args.cpu_threads)
+    global RESIZE_THREADS, RESIZE_BANDS
+    RESIZE_THREADS = max(1, args.cpu_threads)
+    RESIZE_BANDS = ThreadPoolExecutor(RESIZE_THREADS, thread_name_prefix='d1-resize')
+    capability = torch.cuda.get_device_capability()
+    if capability < (8, 0):
+        raise SystemExit('d1-serve-fast needs an NVIDIA GPU of the Ampere generation or newer (FlashAttention 2)')
+    if args.fp4 != 'none' and capability < (10, 0):
+        raise SystemExit('--fp4 needs NVFP4 tensor cores (Blackwell)')
+    if (args.fp8_attention or args.vision_fp8) and capability < (8, 9):
+        raise SystemExit('--fp8-attention and --vision-fp8 need FP8 tensor cores (Ada or newer)')
+    quant = choose_quant(args.quant, capability, args.quant == 'row' and capability >= (8, 9) and fp8_rowwise_works(torch))
+    if quant != args.quant:
+        print(f"--quant {args.quant} is not available on this GPU (compute capability {capability[0]}.{capability[1]}): "
+              f"--quant {quant}", flush=True)
+        args.quant = quant
     # Every shape a request can bring is compiled during the warm-up, never during a request (a runtime compile
     # held a batch for 44 s): no size tied to another by an accidental equality (duck sizing tied the batch size
     # to a two-element plan tensor), and room for every warmed graph before dynamo would fall back to eager.
@@ -267,7 +312,9 @@ def main():
     graphs = None
     if args.graphs:
         from .graphs import GraphPath
-        graphs = GraphPath(model, torch, lone_max=args.graph_max_tokens, compile=args.compile != 'none')
+        buckets = sorted(int(b) for b in args.graph_buckets.split(','))
+        graphs = GraphPath(model, torch, buckets=buckets, lone_max=args.graph_max_tokens, max_rows=args.max_batch,
+                           compile=args.compile != 'none')
         graphs.install()
 
     def prepare_d1_request(request):
@@ -285,7 +332,7 @@ def main():
                 model.system_one(warm_text(words), WARM_QUESTION)
             # batches take other paths than one request: padded rows (different lengths) attend through d1's
             # varlen plan, unpadded ones (equal lengths) without it; both, short and long, at every batch size
-            for batch in (2, 3, 4):
+            for batch in range(2, args.max_batch + 1):
                 for words in (20, 400, 1500):
                     model.system_one_batch([(warm_text(words + 37 * i), WARM_QUESTION) for i in range(batch)])
                     model.system_one_batch([(warm_text(words), WARM_QUESTION)] * batch)
@@ -297,12 +344,12 @@ def main():
             for picture in pictures:
                 model.system_one_batch([(None, WARM_QUESTION, [picture]), (warm_text(60), WARM_QUESTION, [])])
                 model.system_one_batch([(warm_text(400), WARM_QUESTION, []), (None, WARM_QUESTION, [picture])])
-            # the vision tower compiles for each number of pictures a batch holds (1 to MAX_BATCH_SIZE), and takes
+            # the vision tower compiles for each number of pictures a batch holds (1 to --max-batch), and takes
             # another branch when they all have one size
-            for count in range(2, MAX_BATCH_SIZE + 1):
+            for count in range(2, args.max_batch + 1):
                 model.system_one_batch([(None, WARM_QUESTION, [pictures[i % len(pictures)]]) for i in range(count)])
                 model.system_one_batch([(None, WARM_QUESTION, [pictures[1]])] * count)
-            model.system_one_batch([(None, WARM_QUESTION, [p]) for p in pictures[:MAX_BATCH_SIZE - 1]]
+            model.system_one_batch([(None, WARM_QUESTION, [p]) for p in pictures[:args.max_batch - 1]]
                                    + [(warm_text(60), WARM_QUESTION, [])])
             if graphs is not None:
                 graphs.capture_all()
@@ -337,6 +384,8 @@ def main():
         'linear_layers': len(linears), 'fp8_linear_layers': len(eligible_names) if args.quant != 'none' else 0,
         'nvfp4_linear_layers': len(fp4_names) if args.quant != 'none' else 0, 'vision_fp8_linear_layers': vision_linears, 'fp8_attention': args.fp8_attention, 'fast_pictures': args.fast_pictures, 'fused_projections': args.fuse, 'compiled': args.compile, 'cuda_graphs': graphs is not None,
         'graph_max_tokens': args.graph_max_tokens if graphs is not None else None,
+        'graph_buckets': graphs.buckets if graphs is not None else None, 'max_batch': args.max_batch,
+        'compute_capability': f'{capability[0]}.{capability[1]}',
         'verified_fp8_ops': fp8_ops, 'torch': torch.__version__, 'torchao': torchao.__version__,
         'script_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'native_max_pixels': model.engine.max_pixels, 'checkpoint': 'LiquidAI/d1-2B',
@@ -381,7 +430,7 @@ def main():
             first = jobs.get()
             batch = [first]
             deadline = first[0] + batch_wait
-            while len(batch) < MAX_BATCH_SIZE:
+            while len(batch) < args.max_batch:
                 try:  # what is already queued joins at once; with a wait, what arrives before the deadline
                     batch.append(jobs.get_nowait() if batch_wait <= 0
                                  else jobs.get(timeout=max(0, deadline - time.monotonic())))
@@ -396,7 +445,7 @@ def main():
         return future.result()
 
     threading.Thread(target=batch_worker, name='d1-batch', daemon=True).start()
-    print(f'd1 batching: up to {MAX_BATCH_SIZE} requests, up to {args.batch_wait_ms:g} ms to collect', flush=True)
+    print(f'd1 batching: up to {args.max_batch} requests, up to {args.batch_wait_ms:g} ms to collect', flush=True)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'

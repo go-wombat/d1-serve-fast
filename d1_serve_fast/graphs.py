@@ -1,7 +1,7 @@
 """CUDA graphs for d1-2B's one-question text requests, alone or packed together, under the checkpoint's engine.
 
 A request of one question under d1's `set` attention reads all of itself both ways on its full-attention layers and
-causally on its sliding-window and convolution layers. Up to `MAX_ROWS` such requests are packed back to back into
+causally on its sliding-window and convolution layers. Up to `max_rows` such requests are packed back to back into
 one row (prepacking: no padding between them, one pass over the weights for all) and padded at its end to a length
 bucket. Each request, and the padding, is its own varlen segment (`cu`): full attention reads within a segment both
 ways, sliding attention causally within it and its window, the convolution never reads across a segment's start,
@@ -17,14 +17,12 @@ from __future__ import annotations
 
 import sys
 
-MAX_ROWS = 4  # requests packed into one replay (the server's batch)
-MAX_SLOTS = 4 * MAX_ROWS  # answer slots a replay returns; a lone question has one a code
 TAIL = 8  # tokens the last two layers compute for a lone row answered at its end (the convolution's window is 7)
 
 
 class GraphPath:
     def __init__(self, model, torch, buckets=(64, 128, 256, 384, 512, 640, 768, 896, 1024), lone_max: int = 512,
-                 compile: bool = True):
+                 max_rows: int = 4, compile: bool = True):
         self.torch, self.model, self.engine = torch, model, model.engine
         self.lm = model.model.language_model
         cfg = self.lm.config
@@ -32,6 +30,8 @@ class GraphPath:
         self.head_dim = cfg.head_dim
         self.scale = self.head_dim ** -0.5
         self.buckets = sorted(buckets)
+        self.max_rows = max_rows  # requests packed into one replay (the server's batch)
+        self.max_slots = 4 * max_rows  # answer slots a replay returns; a lone question has one a code
         # a request alone longer than this runs the engine's pass: its padding to a bucket costs more than the
         # launches a graph saves (829 tokens: 38 ms in the 1024 bucket, 34 ms in the engine's pass)
         self.lone_max = lone_max
@@ -175,9 +175,9 @@ class GraphPath:
         if self.pool is None:
             self.pool = torch.cuda.graph_pool_handle()
         ids = torch.full((1, length), self.pad, dtype=torch.long, device=self.device)
-        cu = torch.tensor([0, length - 1] + [length] * MAX_ROWS, dtype=torch.int32, device=self.device)
+        cu = torch.tensor([0, length - 1] + [length] * self.max_rows, dtype=torch.int32, device=self.device)
         pos = torch.arange(length, device=self.device)[None]
-        slots = torch.zeros(MAX_SLOTS, dtype=torch.long, device=self.device)
+        slots = torch.zeros(self.max_slots, dtype=torch.long, device=self.device)
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):  # kernels chosen and workspaces made outside the capture
@@ -214,8 +214,8 @@ class GraphPath:
         ends = [s + len(ids) for s, ids in zip(starts, rows)]
         ids_buf.copy_(host_ids)
         pos.copy_(host_pos)
-        cu.copy_(torch.tensor([0, *ends] + [length] * (MAX_ROWS + 1 - len(rows)), dtype=torch.int32))
-        where = torch.zeros(MAX_SLOTS, dtype=torch.long)
+        cu.copy_(torch.tensor([0, *ends] + [length] * (self.max_rows + 1 - len(rows)), dtype=torch.int32))
+        where = torch.zeros(self.max_slots, dtype=torch.long)
         where[:len(at)] = torch.tensor([starts[r] + p for r, p in at])
         slots.copy_(where)
         graph.replay()
@@ -225,7 +225,8 @@ class GraphPath:
     # ------------------------------------------------------------------ engine
 
     def _eligible(self, seqs, batch, slots, pointer) -> bool:
-        if pointer is not None or self.engine.attention != 'set' or len(batch) > MAX_ROWS or len(slots) > MAX_SLOTS:
+        if (pointer is not None or self.engine.attention != 'set' or len(batch) > self.max_rows
+                or len(slots) > self.max_slots):
             return False
         for b in batch:
             _, _, ids, _, question, ends, inputs = seqs[b]

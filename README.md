@@ -8,6 +8,11 @@ d1 answers typed questions about a text or a picture in one forward pass (`noul`
 with nothing decoded. This server spends 2–8× less time on them than the checkpoint's engine with FP8 (a short text:
 14× less at the client), and its decisions stay about as close to the unquantized model as before.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
+  <img src="docs/speed-light.svg" width="820" alt="How many times sooner the answer arrives than with the checkpoint's engine with FP8: short text 14.5 times (107 to 7.4 ms), 829 tokens 3.9 times, 3,187 tokens 3.9 times, 12,568 tokens 3.1 times, 4 texts at once 2.1 times, a 1920 by 1080 picture 2.5 times.">
+</picture>
+
 ## Speed
 
 NVIDIA RTX PRO 2000 Blackwell (16 GB, 70 W), both servers measured with the same scripts in one session. "Before" is
@@ -85,7 +90,10 @@ options. A request too large for the GPU's memory gets `503`.
 | `--fast-pictures` | off | Picture downscaling on four threads, the processor's resize and normalization on the GPU |
 | `--graph-max-tokens` | 512 | Longest lone text that replays a CUDA graph |
 | `--batch-wait-ms` | 0 | Time to collect a batch when a request arrives alone |
-| `--quant` | `row` | FP8 scale per `row` or per `tensor`, or `none` for BF16 |
+| `--max-batch` | 4 | Requests answered in one pass, and packed into one CUDA graph |
+| `--graph-buckets` | `64,128,…,1024` | Token lengths of the CUDA graphs; tune them on another GPU |
+| `--cpu-threads` | 4 | PyTorch's CPU threads and the picture resize threads |
+| `--quant` | `row` | FP8 scale per `row` or per `tensor`, or `none` for BF16; lowered to what the GPU runs |
 | `--no-graphs`, `--no-warm`, `--compile none` | | Turn off CUDA graphs, the startup warm-up, compilation |
 | `--fp4 mlp`, `--fp8-attention`, `--vision-fp8` | off | Experiments; see [why they are off](docs/design.md#tested-and-left-off) |
 
@@ -106,10 +114,12 @@ In short (details, measurements and sources in [docs/design.md](docs/design.md))
 
 ## Requirements and limits
 
-- An NVIDIA GPU with FP8 tensor cores (Ada, Hopper, Blackwell). Measured on one Blackwell workstation card
-  (sm_120) on Linux only.
+- An NVIDIA GPU from Ampere on, on Linux (PyTorch's FlashAttention 2). FP8 needs FP8 tensor cores (Ada, Hopper,
+  Blackwell); on an older GPU the server falls back to BF16, and to a scale per tensor where torch has no rowwise
+  FP8 matmul, and says so at startup. Measured on one Blackwell workstation card (sm_120) only: the graph buckets,
+  the batch size and the thread count were tuned there and are flags.
 - About 3 GB of GPU memory at rest, plus room for the longest request or batch.
-- Batches of up to four requests. Graphs serve one-question texts; anything else runs the compiled engine.
+- Batches of up to `--max-batch` requests. Graphs serve one-question texts; anything else runs the compiled engine.
 - A batch that cannot be packed into a graph (pictures, several questions, texts over 1,024 tokens together) runs
   padded to its longest row. Texts of very different lengths then take longer together than one by one: four texts
   of 65 to 1,218 tokens took 182 ms as one batch against 88 ms one after another (`tests/check_batches.py`).

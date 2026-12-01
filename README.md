@@ -5,8 +5,8 @@ checkpoint's own `trust_remote_code` model and engine, so prompts, picture proce
 the checkpoint's. It replaces what the profile showed was slow.
 
 d1 answers typed questions about a text or a picture in one forward pass (`noul`, `choice`, `score`, span reads),
-with nothing decoded. This server spends 2–8× less time on them than the checkpoint's engine with FP8, and its
-decisions stay about as close to the unquantized model as before.
+with nothing decoded. On an RTX PRO 2000 this server spends 2–8× less time on them than the checkpoint's engine with
+FP8, and its decisions stay about as close to the unquantized model as before.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
@@ -15,23 +15,22 @@ decisions stay about as close to the unquantized model as before.
 
 ## Speed
 
-NVIDIA RTX PRO 2000 Blackwell (16 GB, 70 W), both measured with the same scripts in one session. "Before" is the
-checkpoint's engine with torchao FP8 per tensor, not compiled. The server's own `runtime_ms`, medians.
+The server's own time per request (`runtime_ms`), medians, with its defaults:
 
-| Request | Before | d1-serve-fast |
-| --- | ---: | ---: |
-| Short text, 54 tokens | 57 ms | **7 ms** |
-| Text, 829 tokens | 79 ms | **32.5 ms** |
-| Text, 3,187 tokens | 402 ms | **115 ms** |
-| Text, 12,568 tokens | 1.92 s | **0.64 s** |
-| Picture, 512×384 | 68 ms | **23 ms** |
-| Picture, 1280×720 | 164 ms | **83 ms** |
-| Picture, 1920×1080 | 334 ms | **152 ms** |
-| Picture, 2400×1600 | 352 ms | **160 ms** |
+| Request | H100 | RTX 4090 | A40 | RTX PRO 2000 |
+| --- | ---: | ---: | ---: | ---: |
+| Short text, 54 tokens | 3 ms | 3 ms | 9 ms | 7 ms |
+| Text, 829 tokens | 8 ms | 13 ms | 32 ms | 32 ms |
+| Text, 3,187 tokens | 20 ms | 45 ms | 108 ms | 116 ms |
+| Text, 12,568 tokens | 80 ms | 210 ms | 450 ms | 642 ms |
+| Picture, 512×384 | 13.5 ms | 12 ms | 25 ms | 24 ms |
+| Picture, 1920×1080 | 44 ms | 62 ms | 152 ms | 156 ms |
 
-Short requests read every weight once and run close to the card's memory bandwidth. Long ones hold the card at its
-70 W power cap, where the matmuls run at about 1.6 GHz. Full tables, history and method:
-[results/benchmark.md](results/benchmark.md).
+The A40 has no FP8, so the server runs BF16 there; the RTX PRO 2000 is a 70 W card. Short requests read every
+weight once or wait on the CPU that launches the kernels; long ones are compute-bound. On an H100,
+`--graph-max-tokens 4097` with graph buckets up to 4096 makes texts above 512 tokens another 18–30% faster. The
+chart above is the RTX PRO 2000 against the checkpoint's engine with FP8. Every measurement:
+[results/gpus.md](results/gpus.md) and [results/benchmark.md](results/benchmark.md).
 
 ## Decisions
 
@@ -47,13 +46,6 @@ data?", compared with the unquantized BF16 model. A flip is a decision on the ot
 
 Every flip lies where BF16 itself gives 0.45–0.55. The sets, their generators and the scored runs are in
 [data/](data), [bench/](bench) and [results/runs/](results/runs).
-
-## Other GPUs
-
-Also tested on an RTX 4090, an A40 and an H100 with the same scripts. The server runs on all of them and compiles
-nothing after its warm-up, and the defaults suit them. On an H100, `--graph-max-tokens 4097` with graph buckets up to
-4096 makes texts above 512 tokens 18–30% faster. The A40 has no FP8, so the server runs BF16 there. Tables:
-[results/gpus.md](results/gpus.md).
 
 ## Quick start
 
@@ -118,8 +110,8 @@ In short (details, measurements and sources in [docs/design.md](docs/design.md))
 
 - An NVIDIA GPU from Ampere on, on Linux (PyTorch's FlashAttention 2). FP8 needs FP8 tensor cores (Ada, Hopper,
   Blackwell); on an older GPU the server falls back to BF16, and to a scale per tensor where torch has no rowwise
-  FP8 matmul, and says so at startup. Tuned on one Blackwell workstation card (sm_120); see
-  [Other GPUs](#other-gpus).
+  FP8 matmul, and says so at startup. Tested on an H100, an RTX 4090, an A40 and an RTX PRO
+  2000 ([Speed](#speed)).
 - About 3 GB of GPU memory at rest, plus room for the longest request or batch.
 - Batches of up to `--max-batch` requests. Graphs serve one-question texts; anything else runs the compiled engine.
 - A batch that cannot be packed into a graph (pictures, several questions, texts over 1,024 tokens together) runs

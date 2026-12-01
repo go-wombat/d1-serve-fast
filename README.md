@@ -5,54 +5,60 @@ checkpoint's own `trust_remote_code` model and engine, so prompts, picture proce
 the checkpoint's. It replaces what the profile showed was slow.
 
 d1 answers typed questions about a text or a picture in one forward pass (`noul`, `choice`, `score`, span reads),
-with nothing decoded. This server answers them 1.5–7× sooner than the checkpoint's own engine on the same GPU (a short
-text 2.4–7×, 12,568 tokens 1.6–2.6×), measured on four GPUs from a 70 W RTX PRO 2000 to an H100. Its FP8 moves
-decisions only where the model itself is close to 0.5.
+with nothing decoded. This server spends 2–8× less time on them than the checkpoint's engine with FP8 (a short text:
+14× less at the client), and its decisions stay about as close to the unquantized model as before.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
   <img src="docs/speed-light.svg" width="820" alt="How many times sooner the answer arrives than with the checkpoint's engine with FP8: short text 14.5 times (107 to 7.4 ms), 829 tokens 3.9 times, 3,187 tokens 3.9 times, 12,568 tokens 3.1 times, 4 texts at once 2.1 times, a 1920 by 1080 picture 2.5 times.">
 </picture>
 
-The chart is the RTX PRO 2000 against the engine it replaced there: the checkpoint's engine with FP8, behind a server
-that collected batches for 8 ms ([results/benchmark.md](results/benchmark.md)). The tables below compare every GPU
-with the checkpoint's own engine as it ships.
-
 ## Speed
 
-The checkpoint's own engine (BF16, not compiled) → this server, on the same GPU, server ms; four at once: until the
-client has all four answers. Medians, every GPU through the same scripts ([protocol](bench/README.md#protocol)).
+NVIDIA RTX PRO 2000 Blackwell (16 GB, 70 W), both servers measured with the same scripts in one session. "Before" is
+the checkpoint's engine with torchao FP8 per tensor, not compiled, behind a server that collects batches for 8 ms.
+Server: the server's own `runtime_ms`; client: until the client has the answer. Medians.
 
-| Request | RTX PRO 2000 (70 W) | RTX 4090 | A40 (BF16) | H100 |
+| Request | Before, server | Before, client | d1-serve-fast, server | d1-serve-fast, client |
 | --- | ---: | ---: | ---: | ---: |
-| Short text, 54 tokens | 17 → **7** | 14 → **3** | 35 → **9** | 22 → **3** |
-| Text, 829 tokens | 82 → **32** | 27 → **13** | 53 → **32** | 23 → **8** |
-| Text, 3,187 tokens | 355 → **116** | 92 → **45** | 177 → **108** | 44 → **20** |
-| Text, 12,568 tokens | 1,646 → **642** | 470 → **210** | 722 → **450** | 178 → **80** |
-| 4 short texts at once | 55 → **23** | 32 → **12** | 69 → **28** | 52 → **10** |
-| Picture, 1920×1080 | 339 → **156** | 134 → **62** | 236 → **152** | 106 → **44** |
+| Short text, 54 tokens | 57 ms | 107 ms | **7 ms** | **7.4 ms** |
+| Text, 829 tokens | 79 ms | 128 ms | **33 ms** | **33 ms** |
+| Text, 3,187 tokens | 402 ms | 453 ms | **115 ms** | **116 ms** |
+| Text, 12,568 tokens | 1.92 s | 1.97 s | **0.64 s** | **0.64 s** |
+| 2 short texts at once, until both answered | | 55 ms | | **16 ms** |
+| 4 short texts at once | | 51 ms | | **24 ms** |
+| 8 short texts at once | | 119 ms | | **45 ms** |
+| Picture, 512×384 | 68 ms | | **23 ms** | |
+| Picture, 1280×720 | 164 ms | | **83 ms** | |
+| Picture, 1920×1080 | 334 ms | | **152 ms** | |
+| Picture, 2400×1600 | 352 ms | | **160 ms** | |
 
-The A40 has no FP8 tensor cores, so the server runs BF16 there. Short requests read every weight once, or wait on
-the CPU that launches the kernels; long ones are compute-bound, on the RTX PRO 2000 at its 70 W power cap. All
-tables, other flags and the hosts: [results/gpus.md](results/gpus.md); the runs while the server was built:
+Short requests read every weight once and run close to the card's memory bandwidth. Long ones hold the card at its
+70 W power cap, where the matmuls run at about 1.6 GHz. Requests at once vary from round to round with the order they
+arrive in (8 at once: 37–50 ms over 20 rounds). Full tables, history and method:
 [results/benchmark.md](results/benchmark.md).
 
 ## Decisions
 
 Four synthetic sets in English, Dutch, French and Danish, scored for "does this contain personal or sensitive
-data?", against the checkpoint's own engine (BF16) on the same GPU. A flip is a decision on the other side of 0.5.
+data?", compared with the unquantized BF16 model. A flip is a decision on the other side of 0.5.
 
-| Set | RTX PRO 2000 | RTX 4090 | A40 (BF16) | H100 |
-| --- | ---: | ---: | ---: | ---: |
-| 200 texts with and without personal data | 0 | 0 | 0 | 0 |
-| 1,050 borderline texts (a first name, an internal address, an order number, a condition without a name) | 28 | 27 | 5 | 29 |
-| the same, four at once | 27 | 37 | 3 | 29 |
-| 120 long documents, 600–6,000 tokens, around borderline sentences | 5 | 3 | 1 | 4 |
-| 88 pictures: ID cards, emails, invoices, medical notes, a configuration with secrets, charts, screens | 0 | 2 | 0 | 1 |
+| Set | Before | d1-serve-fast |
+| --- | ---: | ---: |
+| 200 texts with and without personal data | 0 flips | 0 flips |
+| 1,050 borderline texts (a first name, an internal address, an order number, a condition without a name) | 31 | 25 (28 when sent four at once) |
+| 120 long documents, 600–6,000 tokens, around borderline sentences | 2 | 2 |
+| 88 pictures: ID cards, emails, invoices, medical notes, a configuration with secrets, charts, screens | 0 | 0 |
 
-Every flip lies where the checkpoint's engine gives 0.44–0.57, except one picture on the H100 (0.40, a configuration
-with secrets). For scale: the checkpoint's engine on two GPUs differs by 3–4 borderline decisions. The sets, their
-generators and the scored runs are in [data/](data), [bench/](bench) and [results/gpus/](results/gpus).
+Every flip lies where BF16 itself gives 0.45–0.55. The sets, their generators and the scored runs are in
+[data/](data), [bench/](bench) and [results/runs/](results/runs).
+
+## Other GPUs
+
+Also tested on an RTX 4090, an A40 and an H100 with the same scripts. The server runs on all of them and compiles
+nothing after its warm-up, and the defaults suit them. On an H100, `--graph-max-tokens 4097` with graph buckets up to
+4096 makes texts above 512 tokens 18–30% faster. The A40 has no FP8, so the server runs BF16 there. Tables:
+[results/gpus.md](results/gpus.md).
 
 ## Quick start
 
@@ -61,9 +67,8 @@ hf download LiquidAI/d1-2B --local-dir models/d1-2B
 docker compose -f docker/compose.yaml up -d --build
 ```
 
-The first start compiles every request shape the server takes, mostly on one CPU thread: 5–11 minutes on the RTX PRO
-2000, RTX 4090 and A40 hosts. With the compile cache in the `d1-cache` volume a restart takes a few minutes. Until then `/health` does not
-answer.
+The first start compiles every request shape the server takes, about 11 minutes; with the compile cache in the
+`d1-cache` volume a restart takes a few. Until then `/health` does not answer.
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -d '{
@@ -90,9 +95,9 @@ options. A request too large for the GPU's memory gets `503`.
 | Flag | Default | |
 | --- | --- | --- |
 | `--fast-pictures` | off | Picture downscaling on four threads, the processor's resize and normalization on the GPU |
-| `--graph-max-tokens` | 512 | Longest lone text that replays a CUDA graph; on an H100, 4097 with buckets up to 4096 is 18–30% faster from 512 tokens on |
+| `--graph-max-tokens` | 512 | Longest lone text that replays a CUDA graph |
 | `--batch-wait-ms` | 0 | Time to collect a batch when a request arrives alone |
-| `--max-batch` | 4 | Requests answered in one pass, and packed into one CUDA graph; 8 is a little faster for bursts on an RTX 4090 or H100 |
+| `--max-batch` | 4 | Requests answered in one pass, and packed into one CUDA graph |
 | `--graph-buckets` | `64,128,…,1024` | Token lengths of the CUDA graphs; tune them on another GPU |
 | `--cpu-threads` | 4 | PyTorch's CPU threads and the picture resize threads |
 | `--quant` | `row` | FP8 scale per `row` or per `tensor`, or `none` for BF16; lowered to what the GPU runs |
@@ -118,8 +123,8 @@ In short (details, measurements and sources in [docs/design.md](docs/design.md))
 
 - An NVIDIA GPU from Ampere on, on Linux (PyTorch's FlashAttention 2). FP8 needs FP8 tensor cores (Ada, Hopper,
   Blackwell); on an older GPU the server falls back to BF16, and to a scale per tensor where torch has no rowwise
-  FP8 matmul, and says so at startup. Measured on an RTX PRO 2000 Blackwell (sm_120), an RTX 4090 (sm_89), an A40
-  (sm_86, BF16) and an H100 (sm_90); the defaults suit the first three, an H100 gains from longer graphs (above).
+  FP8 matmul, and says so at startup. Tuned on one Blackwell workstation card (sm_120); see
+  [Other GPUs](#other-gpus).
 - About 3 GB of GPU memory at rest, plus room for the longest request or batch.
 - Batches of up to `--max-batch` requests. Graphs serve one-question texts; anything else runs the compiled engine.
 - A batch that cannot be packed into a graph (pictures, several questions, texts over 1,024 tokens together) runs

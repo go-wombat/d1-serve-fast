@@ -161,6 +161,7 @@ exactly). The largest change on a picture is on the H100: 0.13, one picture of a
 | cuDNN attention (SDPA) | 24.5 vs 24.3 ms at 13k tokens | No faster than FlashAttention 2 on sm_120; slower for the vision encoder. |
 | CUDA graphs for lone texts above 511 tokens | 829 tokens 38 vs 34 ms | The padding to a bucket costs more than the launches saved. |
 | Programmatic dependent launch in inductor's kernels (`TORCHINDUCTOR_ENABLE_PDL`), as Strata, Basalt and Maya use it | RTX PRO 2000: the same speed, bursts of 2–4 slower (12.5 → 16.1 ms) | No gain on sm_120, and the answers were not the same bits (another compile); not measured on an H100. |
+| Block-scaled FP8 (MXFP8 with every block scale 1, the same products), which Basalt found at full rate on an RTX 5090 where plain FP8 with FP32 accumulation runs at half | RTX PRO 2000: 5–13% slower than the FP8 matmul the server runs (sustained 96 against 100 TFLOPS) | Plain FP8 is not half-rate on this card, which is bound by its 70 W; a kernel of our own would gain nothing here. Untested on a GeForce RTX 5090. |
 | Triton FP8 matmuls autotuned by inductor (`max-autotune`, Triton backend only) | — | Inductor offered no choice for the rowwise FP8 matmul here (`NoValidChoicesError`); not pursued, since torch's CUTLASS kernel already runs at 88–123 TFLOPS. |
 
 NVFP4 and FP8 attention stay in `d1_serve_fast/experimental` behind their flags.

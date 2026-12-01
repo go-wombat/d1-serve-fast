@@ -1,0 +1,261 @@
+"""CUDA graphs for d1-2B's one-question text requests, alone or packed together, under the checkpoint's engine.
+
+A request of one question under d1's `set` attention reads all of itself both ways on its full-attention layers and
+causally on its sliding-window and convolution layers. Up to `MAX_ROWS` such requests are packed back to back into
+one row (prepacking: no padding between them, one pass over the weights for all) and padded at its end to a length
+bucket. Each request, and the padding, is its own varlen segment (`cu`): full attention reads within a segment both
+ways, sliding attention causally within it and its window, the convolution never reads across a segment's start,
+and rotary positions restart at each segment. A request alone is the same with one segment. Shapes are then fixed per
+bucket, so each bucket's forward is compiled (inductor fuses it as the engine's own compile does) and captured once,
+then replayed with its inputs copied into the graph's buffers.
+
+Only the answer slots' hidden states leave the graph, and only the readout's option tokens are projected (the
+softmax over the options cancels the vocabulary's log-sum-exp); the engine's own pass, which takes anything else
+(media, several questions, reads, longer rows), projects its slots the same way.
+"""
+from __future__ import annotations
+
+import sys
+
+MAX_ROWS = 4  # requests packed into one replay (the server's batch)
+MAX_SLOTS = 4 * MAX_ROWS  # answer slots a replay returns; a lone question has one a code
+TAIL = 8  # tokens the last two layers compute for a lone row answered at its end (the convolution's window is 7)
+
+
+class GraphPath:
+    def __init__(self, model, torch, buckets=(64, 128, 256, 384, 512, 640, 768, 896, 1024), lone_max: int = 512,
+                 compile: bool = True):
+        self.torch, self.model, self.engine = torch, model, model.engine
+        self.lm = model.model.language_model
+        cfg = self.lm.config
+        self.kinds, self.window = cfg.layer_types, cfg.sliding_window
+        self.head_dim = cfg.head_dim
+        self.scale = self.head_dim ** -0.5
+        self.buckets = sorted(buckets)
+        # a request alone longer than this runs the engine's pass: its padding to a bucket costs more than the
+        # launches a graph saves (829 tokens: 38 ms in the 1024 bucket, 34 ms in the engine's pass)
+        self.lone_max = lone_max
+        self.device = self.lm.embed_tokens.weight.device
+        package = type(model).__module__.rsplit('.', 1)[0]
+        self.rotate = sys.modules[package + '.modeling_lfm3'].apply_rotary_pos_emb
+        self.prompt = sys.modules[package + '.prompt']
+        self.slots = sys.modules[package + '.slots']
+        self.head = model.get_output_embeddings().weight
+        self.pad = self.engine.tokenizer.pad_token_id or 0
+        positions = torch.arange(self.buckets[-1], device=self.device)[None]
+        probe = self.lm.embed_tokens.weight[:1][None]
+        with torch.no_grad():  # the model's own cos/sin (rounded to bfloat16 as its forward does)
+            self.rope = {kind: self.lm.rotary_emb(probe, positions, kind) for kind in self.lm.rotary_emb.layer_types}
+        if any(layer.conv.bias for layer in self.lm.layers if not layer.is_attention_layer):
+            raise ValueError('the packed convolution assumes conv_bias false')
+        self.original = self.engine._slot_logits
+        self.run = self.forward
+        if compile:  # one graph per bucket, under the inductor options the engine compiles with (`freezing`)
+            under = sys.modules[package + '.runner']._under
+            self.run = under(getattr(model, 'compile_options', None), torch.compile(self.forward, dynamic=False))
+        self.graphs: dict = {}
+        self.pool = None
+        self.replays = 0
+
+    def install(self) -> None:
+        self.engine._slot_logits = self._slot_logits
+        self._install_tail()
+
+    def _install_tail(self) -> None:
+        """A prefill-only shortcut for the engine's pass of one unpadded row whose answer is its last token (a long
+        text, a picture): nothing after the forward reads a hidden state but that token's, so the last two layers
+        (d1-2B: full attention, then a convolution) need only the last `TAIL` tokens. The attention layer still
+        projects every token (its keys and values), then attends, gates, projects and runs its MLP for the tail's
+        queries alone; the convolution layer, whose window is 7, runs on the tail alone. Its earlier positions are
+        left as the layer before wrote them and never read. 8% of the linear layers' work and a sixth of the
+        attention's, the answer's arithmetic unchanged. `lm.d1_tail_only` turns it on for one pass."""
+        torch, lm, rotate = self.torch, self.lm, self.rotate
+        last, before = lm.layers[-1], lm.layers[-2]
+        lm.d1_tail_only = False
+        if last.is_attention_layer or self.kinds[-2] != 'full_attention':
+            return
+        full_last, full_before = last.forward, before.forward
+
+        def ffn(layer, h):
+            f = layer.feed_forward(layer.ffn_norm(h))
+            return h + (layer.post_ffn_norm(f) if layer.use_sandwich_norm else f)
+
+        def before_forward(hidden_states, position_embeddings=None, attention_mask=None, **kwargs):
+            if not lm.d1_tail_only:
+                return full_before(hidden_states, position_embeddings=position_embeddings,
+                                   attention_mask=attention_mask, **kwargs)
+            attn = before.self_attn
+            b, t, _ = hidden_states.shape
+            x = before.operator_norm(hidden_states)
+            if type(attn.q_proj).__name__ == 'Part':  # the fused q/k/v/gate matmul, every token
+                q, k, v, g = attn.q_proj.group[0](x).split(attn.q_proj.sizes, dim=-1)
+            else:
+                q, k, v, g = attn.q_proj(x), attn.k_proj(x), attn.v_proj(x), attn.gate_proj(x)
+            d = attn.head_dim
+            q = attn.q_norm(q[:, -TAIL:].reshape(b, TAIL, -1, d)).transpose(1, 2)
+            k = attn.k_norm(k.reshape(b, t, -1, d)).transpose(1, 2)
+            v = v.reshape(b, t, -1, d).transpose(1, 2)
+            cos, sin = position_embeddings
+            q, _ = rotate(q, q, cos[:, -TAIL:], sin[:, -TAIL:])
+            _, k = rotate(k, k, cos, sin)
+            out = torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=attn.scaling, enable_gqa=True)
+            gate = torch.sigmoid(g[:, -TAIL:]).unsqueeze(-1)
+            y = attn.o_proj((out.transpose(1, 2) * gate).reshape(b, TAIL, -1).contiguous())
+            if before.use_sandwich_norm:
+                y = before.post_operator_norm(y)
+            return torch.cat([hidden_states[:, :-TAIL], ffn(before, hidden_states[:, -TAIL:] + y)], dim=1)
+
+        def last_forward(hidden_states, position_embeddings=None, attention_mask=None, **kwargs):
+            if not lm.d1_tail_only:
+                return full_last(hidden_states, position_embeddings=position_embeddings,
+                                 attention_mask=attention_mask, **kwargs)
+            tail = hidden_states[:, -TAIL:]
+            y = last.conv(hidden_states=last.operator_norm(tail), past_key_values=None, attention_mask=None)
+            if last.use_sandwich_norm:
+                y = last.post_operator_norm(y)
+            return torch.cat([hidden_states[:, :-TAIL], ffn(last, tail + y)], dim=1)
+
+        before.forward, last.forward = before_forward, last_forward
+
+    # ------------------------------------------------------------------ forward
+
+    def _attention(self, attn, x, kind: str, cu, pos, length: int):
+        torch = self.torch
+        b, t, _ = x.shape
+        shape = (b, t, -1, self.head_dim)
+        q = attn.q_norm(attn.q_proj(x).view(shape)).transpose(1, 2)
+        k = attn.k_norm(attn.k_proj(x).view(shape)).transpose(1, 2)
+        v = attn.v_proj(x).view(shape).transpose(1, 2)
+        cos, sin = (r[:, pos] for r in self.rope[kind])  # positions restart at each segment
+        q, k = self.rotate(q, k, cos, sin)
+        q, k, v = (z.transpose(1, 2)[0].contiguous() for z in (q, k, v))  # (t, heads, d)
+        if kind == 'sliding_attention':  # causal within each segment and the window
+            out = torch.ops.aten._flash_attention_forward(q, k, v, cu, cu, length, length, 0.0, True, False,
+                                                          scale=self.scale, window_size_left=self.window - 1,
+                                                          window_size_right=0)[0]
+        else:  # both ways within each segment
+            out = torch.ops.aten._flash_attention_forward(q, k, v, cu, cu, length, length, 0.0, False, False,
+                                                          scale=self.scale)[0]
+        gate = torch.sigmoid(attn.gate_proj(x)).unsqueeze(-1)
+        return attn.o_proj((out[None] * gate).reshape(b, t, -1))
+
+    def _conv(self, conv, x, pos):
+        """`Lfm3ShortConv` without padding: in_proj, B * x, the causal depthwise conv as d1's shifted sums in fp32
+        (`depthwise.shifted_sum`, the same terms in the same order), each term kept only where it stays within the
+        token's segment (`pos`: the token's distance from its segment's start), then C * conv and out_proj."""
+        torch = self.torch
+        b_, c_, xx = conv.in_proj(x).transpose(-1, -2).chunk(3, dim=-2)
+        hs = b_ * xx
+        weight = conv.conv.weight
+        k, t = weight.shape[-1], hs.shape[-1]
+        p, w = torch.nn.functional.pad(hs.to(weight.dtype), (k - 1, 0)).float(), weight[:, 0, :, None].float()
+        out = sum(p[..., i:i + t] * w[:, i] * (pos >= k - 1 - i) for i in range(k)).to(weight.dtype)
+        y = c_ * out.to(hs.dtype)
+        return conv.out_proj(y.transpose(-1, -2).contiguous())
+
+    def forward(self, ids, cu, pos, slots, length: int):
+        h = self.lm.embed_tokens(ids)
+        for layer, kind in zip(self.lm.layers, self.kinds):
+            x = layer.operator_norm(h)
+            y = (self._attention(layer.self_attn, x, kind, cu, pos[0], length) if layer.is_attention_layer
+                 else self._conv(layer.conv, x, pos))
+            if layer.use_sandwich_norm:
+                y = layer.post_operator_norm(y)
+            h = h + y
+            f = layer.feed_forward(layer.ffn_norm(h))
+            if layer.use_sandwich_norm:
+                f = layer.post_ffn_norm(f)
+            h = h + f
+        return self.lm.embedding_norm(h[0, slots])
+
+    # ------------------------------------------------------------------ graphs
+
+    def capture(self, length: int):
+        torch = self.torch
+        if self.pool is None:
+            self.pool = torch.cuda.graph_pool_handle()
+        ids = torch.full((1, length), self.pad, dtype=torch.long, device=self.device)
+        cu = torch.tensor([0, length - 1] + [length] * MAX_ROWS, dtype=torch.int32, device=self.device)
+        pos = torch.arange(length, device=self.device)[None]
+        slots = torch.zeros(MAX_SLOTS, dtype=torch.long, device=self.device)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):  # kernels chosen and workspaces made outside the capture
+            for _ in range(2):
+                self.run(ids, cu, pos, slots, length)
+        torch.cuda.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self.pool):
+            out = self.run(ids, cu, pos, slots, length)
+        self.graphs[length] = (graph, ids, cu, pos, slots, out)
+        return self.graphs[length]
+
+    def capture_all(self) -> None:
+        for length in self.buckets:
+            if length not in self.graphs:
+                self.capture(length)
+
+    def bucket(self, n: int) -> int | None:
+        """The smallest bucket with at least one padding token (the padding segment is never empty)."""
+        return next((b for b in self.buckets if b > n), None)
+
+    def _packed(self, rows: list[list[int]], at: list[tuple[int, int]]):
+        """Rows packed back to back in one replay; `at`: (row, position in the row) of each slot, in order."""
+        torch = self.torch
+        starts, total = [], 0
+        for ids in rows:
+            starts.append(total)
+            total += len(ids)
+        length = self.bucket(total)
+        graph, ids_buf, cu, pos, slots, out = self.graphs.get(length) or self.capture(length)
+        host_ids = torch.full((1, length), self.pad, dtype=torch.long)
+        host_ids[0, :total] = torch.tensor([t for ids in rows for t in ids])
+        host_pos = torch.cat([torch.arange(len(ids)) for ids in rows] + [torch.arange(length - total)])[None]
+        ends = [s + len(ids) for s, ids in zip(starts, rows)]
+        ids_buf.copy_(host_ids)
+        pos.copy_(host_pos)
+        cu.copy_(torch.tensor([0, *ends] + [length] * (MAX_ROWS + 1 - len(rows)), dtype=torch.int32))
+        where = torch.zeros(MAX_SLOTS, dtype=torch.long)
+        where[:len(at)] = torch.tensor([starts[r] + p for r, p in at])
+        slots.copy_(where)
+        graph.replay()
+        self.replays += 1
+        return out[:len(at)].clone()
+
+    # ------------------------------------------------------------------ engine
+
+    def _eligible(self, seqs, batch, slots, pointer) -> bool:
+        if pointer is not None or self.engine.attention != 'set' or len(batch) > MAX_ROWS or len(slots) > MAX_SLOTS:
+            return False
+        for b in batch:
+            _, _, ids, _, question, ends, inputs = seqs[b]
+            if inputs or question is None or max(question) != 1:
+                return False
+        total = sum(len(seqs[b][2]) for b in batch)
+        return (len(batch) > 1 or total < self.lone_max) and self.bucket(total) is not None
+
+    def _options(self, hidden, index):
+        """The slots' logits over the vocabulary with only the option tokens `index` computed, the rest zero: the
+        readout softmaxes over the options alone, so the vocabulary's other logits never reach an answer."""
+        logz = self.torch.zeros(hidden.shape[0], self.head.shape[0], device=hidden.device)
+        logz[:, index] = self.torch.nn.functional.linear(hidden, self.head[index]).float()
+        return logz
+
+    def _slot_logits(self, seqs, batch, slots, pointer):
+        tokens = sorted({t for s in slots if not isinstance(s[2], self.prompt.Position)
+                         for t in self.prompt.readout_table(self.engine.tokenizer, s[2])[0]})
+        index = self.torch.tensor(tokens, dtype=self.torch.long, device=self.device)
+        if not self._eligible(seqs, batch, slots, pointer):
+            # the engine's own pass, its slots projected on the option tokens only (`slots.output_head`)
+            head = self.slots.output_head
+            self.slots.output_head = lambda model: (lambda x: self._options(x, index))
+            ids = seqs[batch[0]][2]
+            self.lm.d1_tail_only = (len(batch) == 1 and pointer is None and self.engine.attention == 'set'
+                                    and len(ids) > 2 * TAIL and all(s[3] == len(ids) - 1 for s in slots))
+            try:
+                return self.original(seqs, batch, slots, pointer)
+            finally:
+                self.slots.output_head = head
+                self.lm.d1_tail_only = False
+        hidden = self._packed([seqs[b][2] for b in batch], [(s[0], s[3]) for s in slots])
+        return self._options(hidden, index), None

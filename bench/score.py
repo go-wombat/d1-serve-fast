@@ -1,0 +1,67 @@
+"""Score a decision set on a running server: P(yes) for the PII question, per item, saved as JSON.
+
+    python bench/score.py --url http://127.0.0.1:8080 --texts data/texts.json --out runs/mine.texts.json
+    python bench/score.py --url ... --texts data/borderline.json --concurrency 4 --out runs/mine.border4.json
+    python bench/score.py --url ... --pictures data/pictures --out runs/mine.pictures.json
+
+With --concurrency N, N requests are sent at once, so the server batches them. Pictures also record the input
+tokens and the server's runtime, for bench/compare.py --speed.
+"""
+import argparse
+import base64
+import collections
+import http.client
+import json
+import threading
+import time
+from urllib.parse import urlparse
+
+QUESTION = ("Does this text contain personally identifiable information (PII) or other sensitive information that "
+            "should not be shared with an external AI service?")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default="http://127.0.0.1:8080")
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--texts", help="a JSON list of {id, text}")
+    group.add_argument("--pictures", help="a directory from bench/gen_pictures.py")
+    ap.add_argument("--concurrency", type=int, default=1)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+    url = urlparse(args.url)
+
+    if args.texts:
+        items = [(i["id"], {"state": i["text"]}, {}) for i in json.load(open(args.texts))]
+    else:
+        items = []
+        for i in json.load(open(f"{args.pictures}/images.json")):
+            data = base64.b64encode(open(f"{args.pictures}/{i['file']}", "rb").read()).decode()
+            items.append((i["id"], {"images": ["data:image/png;base64," + data]},
+                          {"label": i["label"], "size": i["size"]}))
+
+    conns = [http.client.HTTPConnection(url.hostname, url.port or 80, timeout=900) for _ in range(args.concurrency)]
+    out, sizes = {}, collections.Counter()
+
+    def post(c, item_id, body, extra):
+        body = {"model": "d1-2b", "questions": {"sensitive": {"type": "noul", "instructions": QUESTION}}, **body}
+        t = time.perf_counter()
+        conns[c].request("POST", "/v1/systemone", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        r = conns[c].getresponse()
+        data = json.loads(r.read())
+        if r.status != 200:
+            raise RuntimeError(f"{item_id}: {r.status} {data}")
+        out[item_id] = {"p": data["answers"]["sensitive"]["noul"], "tokens": data["usage"]["input_tokens"],
+                        "runtime_ms": data.get("runtime_ms"), "wall_ms": round((time.perf_counter() - t) * 1000), **extra}
+        sizes[r.getheader("X-D1-Batch-Size")] += 1
+
+    for k in range(0, len(items), args.concurrency):
+        threads = [threading.Thread(target=post, args=(c, *item)) for c, item in enumerate(items[k:k + args.concurrency])]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+    json.dump(out, open(args.out, "w"), indent=1)
+    print(f"scored {len(out)} -> {args.out}; batch sizes {dict(sizes)}")
+
+
+if __name__ == "__main__":
+    main()

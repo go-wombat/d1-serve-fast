@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+models/
+runs/
+data/long.json
+data/pictures/
+data/borderline_candidates.json

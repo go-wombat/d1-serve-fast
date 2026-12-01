@@ -1,0 +1,514 @@
+"""d1-serve-fast: an HTTP server for LiquidAI d1-2B with the checkpoint's own API and decisions, faster on one
+NVIDIA GPU.
+
+- FP8 W8A8 language linears (torchao, a scale per row), the linears that read one input fused into one quantized
+  matmul (q/k/v/gate, w1/w3): each input is quantized once.
+- The language model and the vision tower compiled (d1's own `compile`), the short convolution as shifted sums
+  inductor fuses.
+- CUDA graphs for one-question text requests, alone or up to four packed into one row (`graphs.GraphPath`); the last
+  two layers only for the last tokens when the answer is the last token.
+- Pictures: every shape compiled at startup, prepared on threads and the GPU.
+- No batching wait when a request arrives alone; responses written without Nagle's delay.
+
+Request images are decoded in memory; no request payloads are saved or logged.
+"""
+import argparse
+import base64
+from concurrent.futures import Future, ThreadPoolExecutor
+import gc
+import hashlib
+import io
+import json
+from pathlib import Path
+from queue import Empty, Queue
+import sys
+import threading
+import time
+import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MAX_BATCH_SIZE = 4
+SHARED_INPUT = {"Lfm3Attention": ("q_proj", "k_proj", "v_proj", "gate_proj"), "Lfm3MLP": ("w1", "w3"),
+                "Lfm3VlVisionAttention": ("q_proj", "k_proj", "v_proj"), "Lfm3VlMLP": ("w1", "w3")}
+# picture sizes the warm-up sends: one per size class the vision tower and the language model compile for
+WARM_PICTURES = ((512, 384), (1024, 768), (1920, 1080))
+WARM_QUESTION = {"q": {"type": "noul", "instructions": "Does this text contain personally identifiable information?"}}
+WARM_WORDS = ("project schedule budget review planning meeting agenda roadmap release feature customer feedback "
+              "design testing deployment server network report summary analysis forecast revenue").split()
+
+
+def warm_text(words: int) -> str:
+    return " ".join(WARM_WORDS[i % len(WARM_WORDS)] for i in range(words)) + "."
+
+
+RESIZE_BANDS = ThreadPoolExecutor(4, thread_name_prefix='d1-resize')
+
+
+def banded_cap_pixels(image, max_pixels: int):
+    """d1's `media.cap_pixels` (at most `max_pixels`, bicubic) as four bands resized on threads, each from the whole
+    picture through PIL's `box`: 17 against 5 ms at 1920x1080; a few values in millions differ by one level."""
+    import math
+    from PIL import Image
+    image = image.convert('RGB') if hasattr(image, 'convert') else image
+    w, h = image.size
+    if w * h <= max_pixels:
+        return image
+    scale = math.sqrt(max_pixels / (w * h))
+    ow, oh = max(1, int(w * scale)), max(1, int(h * scale))
+    sy = h / oh
+    edges = [round(oh * i / 4) for i in range(5)]
+
+    def band(i):
+        y0, y1 = edges[i], edges[i + 1]
+        return image.resize((ow, y1 - y0), Image.Resampling.BICUBIC, box=(0, y0 * sy, w, y1 * sy))
+
+    out = Image.new(image.mode, (ow, oh))
+    for i, part in enumerate(RESIZE_BANDS.map(band, range(4))):
+        out.paste(part, (0, edges[i]))
+    return out
+
+
+def warm_picture(width: int, height: int):
+    from PIL import Image, ImageDraw
+    image = Image.new('RGB', (width, height), 'white')
+    draw = ImageDraw.Draw(image)
+    for y in range(10, height, 40):
+        draw.text((10, y), warm_text(12), fill='black')
+    return image
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--checkpoint', type=Path, required=True)
+    parser.add_argument('--host', default='127.0.0.1')
+    parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--quant', choices=['none', 'tensor', 'row'], default='row')
+    parser.add_argument('--fp4', choices=['none', 'mlp', 'all'], default='none')  # NVFP4 W4A4 for these linears
+    parser.add_argument('--fp8-attention', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--vision-fp8', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--fast-pictures', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--fuse', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--compile', choices=['none', 'default', 'autotune'], default='default')
+    parser.add_argument('--freezing', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--shifted-conv', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--graphs', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--graph-max-tokens', type=int, default=512)
+    parser.add_argument('--batch-wait-ms', type=float, default=0.0)
+    parser.add_argument('--warm', action=argparse.BooleanOptionalAction, default=True)
+    args = parser.parse_args()
+
+    import torch
+    import torchao
+    from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerRow, PerTensor, quantize_
+    from PIL import Image
+
+    torch.set_num_threads(4)
+    # Every shape a request can bring is compiled during the warm-up, never during a request (a runtime compile
+    # held a batch for 44 s): no size tied to another by an accidental equality (duck sizing tied the batch size
+    # to a two-element plan tensor), and room for every warmed graph before dynamo would fall back to eager.
+    import torch._dynamo
+    import torch.fx.experimental._config
+    torch.fx.experimental._config.use_duck_shape = False
+    torch._dynamo.config.recompile_limit = 64
+    torch.backends.cuda.enable_cudnn_sdp(False)
+    from transformers import AutoModel
+    model = AutoModel.from_pretrained(str(args.checkpoint), trust_remote_code=True,
+                                      dtype=torch.bfloat16, attn_implementation='sdpa').eval().to('cuda')
+    model.fuse_projections = lambda: None  # fused below, as linears torchao quantizes
+    _ = model.engine  # its lazy initialization calls model.to(), outside inference_mode
+    package = type(model).__module__.rsplit('.', 1)[0]
+
+    def image_question(state, questions, images):
+        return model.system_one(state, questions, media=images)
+
+    color = {'color': {'type': 'choice', 'instructions': 'What color is the image?',
+                       'criteria': {'blue': 'Blue', 'red': 'Red'}}}
+    print('BF16 image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
+          flush=True)
+    backbone = model.model.language_model
+
+    if args.fuse:
+        fuse_linears(torch, backbone)
+    linears = [(name, module) for name, module in backbone.named_modules() if isinstance(module, torch.nn.Linear)]
+
+    def eligible(module, name):
+        return (isinstance(module, torch.nn.Linear) and name.split('.')[-1] not in ('lm_head', 'readout')
+                and module.in_features % 16 == 0 and module.out_features % 16 == 0)
+
+    eligible_names = {name for name, module in linears if eligible(module, name)}
+    def fp4(module, name):
+        return eligible(module, name) and (args.fp4 == 'all' or (args.fp4 == 'mlp' and '.feed_forward.' in name))
+
+    fp4_names = {name for name, module in linears if fp4(module, name)}
+    if args.quant != 'none':
+        if fp4_names:  # NVFP4 (FP4 values, an FP8 scale for each 16), weights and activations; FP8 elsewhere
+            from .experimental.fp4 import NVFP4Linear
+            modules = dict(backbone.named_modules())
+            for name in fp4_names:
+                owner_name, attr = name.rsplit('.', 1)
+                owner, old = modules[owner_name], modules[name]
+                new = NVFP4Linear(old)
+                setattr(owner, attr, new)
+                for part in owner.children():  # a fused group's parts call the new linear
+                    if type(part).__name__ == 'Part' and part.group[0] is old:
+                        part.group[0] = new
+                del old
+            torch.cuda.empty_cache()
+        # an activation row of zeros (a padded position, which the convolution layers zero) needs a scale above
+        # zero: torchao's default has no lower bound, so such a row quantized to 0/0 = NaN, and the NaN in a padded
+        # value reached the real tokens through the sliding-window attention (0 * NaN): batches of different lengths
+        # answered NaN. No real activation row has its largest value below 1e-12, so their scales are unchanged.
+        quantize_(backbone, Float8DynamicActivationFloat8WeightConfig(
+            activation_dtype=torch.float8_e4m3fn, weight_dtype=torch.float8_e4m3fn,
+            granularity=PerRow() if args.quant == 'row' else PerTensor(), activation_value_lb=1e-12),
+            filter_fn=eligible)
+        modules = dict(backbone.named_modules())
+        for name in eligible_names:
+            module = modules[name]
+            if name in fp4_names:
+                if type(module).__name__ != 'NVFP4Linear':
+                    raise RuntimeError(f'NVFP4 conversion failed at {name}')
+            elif type(module.weight).__name__ != 'Float8Tensor':
+                raise RuntimeError(f'FP8 conversion failed at {name}')
+        for m in backbone.modules():  # the parts must call the quantized module, not a replaced original
+            if type(m).__name__ == 'Part' and not (type(m.group[0]).__name__ == 'NVFP4Linear'
+                                                   or type(m.group[0].weight).__name__ == 'Float8Tensor'):
+                raise RuntimeError('A fused projection is not quantized')
+        if fp4_names:  # the MLP's SwiGLU inside the kernel that quantizes w2's input
+            from .experimental.fp4 import NVFP4Linear, nvfp4_mlp_forward
+            fused_mlps = 0
+            for m in backbone.modules():
+                if (type(m).__name__ == 'Lfm3MLP' and isinstance(m.w2, NVFP4Linear)
+                        and type(m.w1).__name__ == 'Part' and isinstance(m.w1.group[0], NVFP4Linear)):
+                    m.forward = types.MethodType(nvfp4_mlp_forward, m)
+                    fused_mlps += 1
+            if fused_mlps != backbone.config.num_hidden_layers:
+                raise RuntimeError(f'NVFP4 MLP path on {fused_mlps} layers')
+    vision_linears = 0
+    if args.vision_fp8:  # the vision tower's linears (not its patchifier) fused and FP8 per row, as the language's
+        tower = model.model.vision_tower
+        fuse_linears(torch, tower)
+
+        def vision_eligible(module, name):
+            return (isinstance(module, torch.nn.Linear) and name != 'patchifier'
+                    and module.in_features % 16 == 0 and module.out_features % 16 == 0)
+
+        vision_linears = sum(vision_eligible(m, n) for n, m in tower.named_modules())
+        quantize_(tower, Float8DynamicActivationFloat8WeightConfig(
+            activation_dtype=torch.float8_e4m3fn, weight_dtype=torch.float8_e4m3fn, granularity=PerRow(),
+            activation_value_lb=1e-12), filter_fn=vision_eligible)
+        torch.cuda.empty_cache()
+    print('FP8 image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
+          flush=True)
+
+    if args.fp8_attention:
+        # a lone unpadded request's full-attention layers (plain bidirectional SDPA in d1) in FP8 (d1_attn)
+        from .experimental.fp8_attention import quantized_attention
+        attention = sys.modules[package + '.attention']
+        attend = attention.Sees.attend
+
+        def fp8_attend(self, q, k, v, scale, window=None):
+            if window is None and attention._fused(q) and q.device in self._calls and self._calls[q.device] is None:
+                return quantized_attention(q, k, v, scale)
+            return attend(self, q, k, v, scale, window)
+
+        attention.Sees.attend = fp8_attend
+    # The compiled vision tower compares the pictures' sizes with each other, and torch.compile makes a graph for
+    # every pattern of equal sizes in a batch (23 for up to 4 pictures; each compiled at its first request, 16-36 s):
+    # pictures go through the tower one at a time instead, always its one-picture graph. The tower reads each
+    # picture on its own (attention within a picture, per-token layers), so the features are the batch's.
+    vl = model.model
+    batched_features = vl.get_image_features
+
+    def get_image_features(pixel_values, image_grid_thw, **kwargs):
+        if image_grid_thw.shape[0] == 1:
+            return batched_features(pixel_values, image_grid_thw, **kwargs)
+        sizes = image_grid_thw.prod(-1).tolist()
+        outs = [batched_features(pv, grid[None], **kwargs) for pv, grid in zip(pixel_values.split(sizes), image_grid_thw)]
+        joined = outs[0]
+        joined.last_hidden_state = torch.cat([o.last_hidden_state for o in outs])
+        joined.pooler_output = tuple(f for o in outs for f in o.pooler_output)
+        return joined
+
+    vl.get_image_features = get_image_features
+
+    # The picture placeholders' masks without the model's sanity check, whose message is an f-string formatting a
+    # GPU count: built before the check runs, it read the count back (`.item()`) and made the CPU wait for the vision
+    # encoder mid-forward on every picture, so the language model's kernels were queued only after it, the GPU idle
+    # meanwhile. The masks are the same.
+    placeholder_mask = vl.get_placeholder_mask
+
+    def get_placeholder_mask(input_ids, inputs_embeds, image_features=None, video_features=None):
+        if input_ids is None:
+            return placeholder_mask(input_ids, inputs_embeds, image_features, video_features)
+        return tuple((input_ids == token).unsqueeze(-1).to(inputs_embeds.device)
+                     for token in (vl.config.image_token_id, vl.config.video_token_id))
+
+    vl.get_placeholder_mask = get_placeholder_mask
+    if args.fast_pictures:
+        # d1's picture cap (one bicubic downscale with PIL, single-threaded) in four bands on threads, each band
+        # resized from the whole picture (PIL's `box`), and the processor's resize, rescale and normalization on
+        # the GPU: only the decoded picture crosses to the GPU, as bytes rather than float32 patches
+        media = sys.modules[package + '.media']
+        media.cap_pixels = banded_cap_pixels
+        processor = model.engine.media.processor.image_processor
+        preprocess = processor.preprocess
+        processor.preprocess = lambda images, *a, **kw: preprocess(images, *a, **{'device': 'cuda', **kw})
+    if args.shifted_conv:
+        # under torch.compile the short convolution is d1's `depthwise`; as shifted sums inductor fuses it with
+        # the gates around it (eager inference keeps d1's Triton kernel)
+        depthwise = sys.modules[package + '.depthwise']
+        sys.modules[package + '.lfm3'].depthwise = lambda padded, weight: depthwise.shifted_sum(padded, weight)
+    if args.compile != 'none':
+        if not args.freezing:
+            model.compile_options = None
+        model.engine.compile('max-autotune-no-cudagraphs' if args.compile == 'autotune' else None)
+
+    graphs = None
+    if args.graphs:
+        from .graphs import GraphPath
+        graphs = GraphPath(model, torch, lone_max=args.graph_max_tokens, compile=args.compile != 'none')
+        graphs.install()
+
+    def prepare_d1_request(request):
+        images = []
+        for uri in request.get('images', []):
+            raw = base64.b64decode(uri.split(',', 1)[1], validate=True)
+            with Image.open(io.BytesIO(raw)) as image:
+                images.append(image.convert('RGB'))
+        return request.get('state'), request['questions'], images
+
+    started = time.perf_counter()
+    if args.warm:
+        with torch.inference_mode():
+            for words in (5, 60, 150, 300, 600, 1200, 2500, 5000):
+                model.system_one(warm_text(words), WARM_QUESTION)
+            # batches take other paths than one request: padded rows (different lengths) attend through d1's
+            # varlen plan, unpadded ones (equal lengths) without it; both, short and long, at every batch size
+            for batch in (2, 3, 4):
+                for words in (20, 400, 1500):
+                    model.system_one_batch([(warm_text(words + 37 * i), WARM_QUESTION) for i in range(batch)])
+                    model.system_one_batch([(warm_text(words), WARM_QUESTION)] * batch)
+            # pictures compile the vision tower and the language model's picture path: one alone at each size
+            # class, then beside a text and beside another picture, so no picture request ever compiles
+            pictures = [warm_picture(w, h) for w, h in WARM_PICTURES]
+            for picture in pictures:
+                model.system_one(None, WARM_QUESTION, media=[picture])
+            for picture in pictures:
+                model.system_one_batch([(None, WARM_QUESTION, [picture]), (warm_text(60), WARM_QUESTION, [])])
+                model.system_one_batch([(warm_text(400), WARM_QUESTION, []), (None, WARM_QUESTION, [picture])])
+            # the vision tower compiles for each number of pictures a batch holds (1 to MAX_BATCH_SIZE), and takes
+            # another branch when they all have one size
+            for count in range(2, MAX_BATCH_SIZE + 1):
+                model.system_one_batch([(None, WARM_QUESTION, [pictures[i % len(pictures)]]) for i in range(count)])
+                model.system_one_batch([(None, WARM_QUESTION, [pictures[1]])] * count)
+            model.system_one_batch([(None, WARM_QUESTION, [p]) for p in pictures[:MAX_BATCH_SIZE - 1]]
+                                   + [(warm_text(60), WARM_QUESTION, [])])
+            if graphs is not None:
+                graphs.capture_all()
+        torch.cuda.synchronize()
+    print(f'Warm-up: {time.perf_counter() - started:.1f} s', flush=True)
+
+    # Verify actual FP8 GEMM in this model, rather than relying on a dtype label.
+    probe = {'state': 'The sky is blue.', 'questions': {'check': {'type': 'choice',
+             'instructions': 'What color is the sky in the statement?', 'criteria': {'blue': 'Blue', 'red': 'Red'}}}}
+    with torch.inference_mode():
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                torch.profiler.ProfilerActivity.CUDA]) as trace:
+            response = model.system_one(probe['state'], probe['questions'])
+        torch.cuda.synchronize()
+    fp8_ops = {event.key: event.count for event in trace.key_averages()
+               if 'scaled_mm' in event.key or 'f8f8' in event.key or 'fp8' in event.key.lower()}
+    if args.quant != 'none' and not fp8_ops and not (graphs is not None and graphs.replays):
+        raise RuntimeError('No real FP8 GEMM was observed in the model')
+    if response['answers']['check']['choice'] != 'blue':
+        raise RuntimeError('FP8 startup decision check failed')
+    gc.collect()
+    torch.cuda.empty_cache()
+    recipe = ('bf16' if args.quant == 'none' else
+              f"torchao-fp8-e4m3fn-w8a8-{'perrow' if args.quant == 'row' else 'pertensor'}"
+              f"{'-fused' if args.fuse else ''}{'' if args.fp4 == 'none' else '-nvfp4-' + args.fp4 + '-rowscale'}"
+              f"{'-fp8attn' if args.fp8_attention else ''}{'-visionfp8' if args.vision_fp8 else ''}-language-v2")
+    report = {
+        'recipe': recipe, 'weight_dtype': 'bfloat16' if args.quant == 'none' else 'float8_e4m3fn',
+        'activation_dtype': 'bfloat16' if args.quant == 'none' else 'float8_e4m3fn',
+        'scaling': {'none': None, 'row': 'per-row', 'tensor': 'per-tensor'}[args.quant],
+        'quantized_scope': 'language-model Linear layers',
+        'linear_layers': len(linears), 'fp8_linear_layers': len(eligible_names) if args.quant != 'none' else 0,
+        'nvfp4_linear_layers': len(fp4_names) if args.quant != 'none' else 0, 'vision_fp8_linear_layers': vision_linears, 'fp8_attention': args.fp8_attention, 'fast_pictures': args.fast_pictures, 'fused_projections': args.fuse, 'compiled': args.compile, 'cuda_graphs': graphs is not None,
+        'graph_max_tokens': args.graph_max_tokens if graphs is not None else None,
+        'verified_fp8_ops': fp8_ops, 'torch': torch.__version__, 'torchao': torchao.__version__,
+        'script_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        'native_max_pixels': model.engine.max_pixels, 'checkpoint': 'LiquidAI/d1-2B',
+    }
+    print(json.dumps({'model': 'd1', 'precision': 'FP8', 'quantization': report}), flush=True)
+    jobs = Queue()
+    batch_wait = args.batch_wait_ms / 1000
+
+    def timed_inference(inference, request):
+        with torch.inference_mode():
+            torch.cuda.synchronize()
+            start = time.perf_counter()
+            result = inference(request)
+            torch.cuda.synchronize()
+        return result, round((time.perf_counter() - start) * 1000)
+
+    def complete_batch(batch):
+        inputs = [request for _, request, _ in batch]
+        try:
+            answers, runtime_ms = timed_inference(model.system_one_batch, inputs)
+            if len(answers) != len(batch):
+                raise RuntimeError('Wrong number of batch answers')
+        except Exception as exc:
+            if len(batch) == 1:
+                batch[0][2].set_exception(exc.with_traceback(None))
+                return
+            out_of_memory = isinstance(exc, torch.cuda.OutOfMemoryError)
+            print('Batch inference error:', type(exc).__name__, flush=True)
+        else:
+            for (_, _, future), answer in zip(batch, answers, strict=True):
+                future.set_result((answer, runtime_ms, len(batch)))
+            return
+
+        if out_of_memory:
+            torch.cuda.empty_cache()
+        # A bad question or a batch too large for VRAM should not fail other requests.
+        for job in batch:
+            complete_batch([job])
+
+    def batch_worker():
+        while True:
+            first = jobs.get()
+            batch = [first]
+            deadline = first[0] + batch_wait
+            while len(batch) < MAX_BATCH_SIZE:
+                try:  # what is already queued joins at once; with a wait, what arrives before the deadline
+                    batch.append(jobs.get_nowait() if batch_wait <= 0
+                                 else jobs.get(timeout=max(0, deadline - time.monotonic())))
+                except Empty:
+                    break
+            complete_batch(batch)
+
+    def submit_d1_request(request):
+        inputs = prepare_d1_request(request)
+        future = Future()
+        jobs.put((time.monotonic(), inputs, future))
+        return future.result()
+
+    threading.Thread(target=batch_worker, name='d1-batch', daemon=True).start()
+    print(f'd1 batching: up to {MAX_BATCH_SIZE} requests, up to {args.batch_wait_ms:g} ms to collect', flush=True)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+        disable_nagle_algorithm = True  # the headers and the body are separate writes
+
+        def respond(self, status, data, batch_size=None):
+            payload = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.send_header('Cache-Control', 'no-store')
+            if batch_size is not None:
+                self.send_header('X-D1-Batch-Size', str(batch_size))
+            if self.close_connection:
+                self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            if 'Transfer-Encoding' in self.headers or self.headers.get('Content-Length', '0') != '0':
+                self.close_connection = True
+            if self.path == '/health':
+                self.respond(200, {'status': 'ok', 'model': 'd1', 'precision': 'FP8', 'quantization': report})
+            else:
+                self.respond(404, {'error': 'Not found'})
+
+        def do_POST(self):
+            if self.path != '/v1/systemone':
+                self.close_connection = True
+                self.respond(404, {'error': 'Not found'})
+                return
+            consumed_body = False
+            try:
+                lengths = self.headers.get_all('Content-Length', [])
+                if 'Transfer-Encoding' in self.headers or len(lengths) != 1:
+                    raise ValueError('Expected one Content-Length and no Transfer-Encoding')
+                size = int(lengths[0])
+                if not 0 < size <= 43_000_000:
+                    raise ValueError('Request too large')
+                body = self.rfile.read(size)
+                if len(body) != size:
+                    raise ValueError('Incomplete request body')
+                consumed_body = True
+                request = json.loads(body)
+                if not isinstance(request, dict) or not isinstance(request.get('questions'), dict):
+                    raise ValueError('Invalid decision request')
+                images = request.get('images', [])
+                if not isinstance(images, list) or len(images) > 1:
+                    raise ValueError('Expected one image at most')
+                if any(not isinstance(image, str) or not image.startswith(('data:image/jpeg;base64,',
+                        'data:image/png;base64,', 'data:image/webp;base64,')) for image in images):
+                    raise ValueError('Images must be embedded JPEG, PNG or WebP')
+                response, runtime_ms, batch_size = submit_d1_request(request)
+                response.update(runtime_ms=runtime_ms, precision='FP8', quantization_recipe=recipe)
+                self.respond(200, response, batch_size)
+            except ValueError as exc:
+                if not consumed_body:
+                    self.close_connection = True
+                self.respond(400, {'error': str(exc)})
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                self.respond(503, {'error': 'Not enough GPU memory for this request.'})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:
+                print('Inference error:', type(exc).__name__, flush=True)
+                self.respond(502, {'error': 'Inference failed: ' + type(exc).__name__})
+
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f'Ready: d1 FP8 on {args.host}:{args.port}', flush=True)
+    server.serve_forever()
+
+
+def fuse_linears(torch, backbone) -> None:
+    """Each module's linears on one input (`SHARED_INPUT`) as one `nn.Linear`, called by the first and split: torchao
+    quantizes it as one weight, so the input is quantized once. The original linears are freed."""
+    nn = torch.nn
+
+    class Part(nn.Module):
+        """One projection of a fused group: the first computes the group's matmul, the last drops the parts."""
+
+        def __init__(self, fused, index, sizes):
+            super().__init__()
+            self.group, self.index, self.sizes, self.last = [fused], index, sizes, index == len(sizes) - 1
+
+        def forward(self, x):
+            fused = self.group[0]
+            if self.index == 0:
+                fused.parts = fused(x).split(self.sizes, dim=-1)
+            out = fused.parts[self.index]
+            if self.last:
+                fused.parts = None
+            return out
+
+    for m in list(backbone.modules()):
+        names = SHARED_INPUT.get(type(m).__name__)
+        if not names:
+            continue
+        linears = [getattr(m, n) for n in names]
+        if not all(type(lin) is nn.Linear and lin.bias is None for lin in linears):
+            continue
+        sizes = [lin.out_features for lin in linears]
+        w = linears[0].weight
+        fused = nn.Linear(linears[0].in_features, sum(sizes), bias=False, device=w.device, dtype=w.dtype)
+        with torch.no_grad():
+            fused.weight.copy_(torch.cat([lin.weight for lin in linears]))
+        fused.requires_grad_(False)
+        m.fused_linear = fused
+        for i, n in enumerate(names):
+            setattr(m, n, Part(fused, i, sizes))
+    torch.cuda.empty_cache()
+
+
+if __name__ == '__main__':
+    main()

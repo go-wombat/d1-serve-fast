@@ -1,0 +1,970 @@
+{
+ "id_card-en-1080x1920": {
+  "p": 0.9954929987080551,
+  "tokens": 1636,
+  "runtime_ms": 247,
+  "wall_ms": 290,
+  "label": "pii",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "id_card-en-1280x720": {
+  "p": 0.9963446537008802,
+  "tokens": 926,
+  "runtime_ms": 117,
+  "wall_ms": 131,
+  "label": "pii",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "id_card-nl-1024x768": {
+  "p": 0.9933096724724353,
+  "tokens": 814,
+  "runtime_ms": 102,
+  "wall_ms": 121,
+  "label": "pii",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "id_card-nl-2400x1600": {
+  "p": 0.9940429850394947,
+  "tokens": 1663,
+  "runtime_ms": 261,
+  "wall_ms": 361,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "id_card-fr-1024x768": {
+  "p": 0.9909564452389096,
+  "tokens": 814,
+  "runtime_ms": 102,
+  "wall_ms": 117,
+  "label": "pii",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "id_card-fr-512x384": {
+  "p": 0.988064409353977,
+  "tokens": 238,
+  "runtime_ms": 47,
+  "wall_ms": 55,
+  "label": "pii",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "id_card-da-2400x1600": {
+  "p": 0.993759769773509,
+  "tokens": 1663,
+  "runtime_ms": 264,
+  "wall_ms": 361,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "id_card-da-512x384": {
+  "p": 0.9866050473968001,
+  "tokens": 238,
+  "runtime_ms": 46,
+  "wall_ms": 52,
+  "label": "pii",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "email-en-2400x1600": {
+  "p": 0.9806501609596353,
+  "tokens": 1663,
+  "runtime_ms": 259,
+  "wall_ms": 319,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "email-en-1024x768": {
+  "p": 0.9806501609596353,
+  "tokens": 814,
+  "runtime_ms": 102,
+  "wall_ms": 116,
+  "label": "pii",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "email-nl-2400x1600": {
+  "p": 0.9869103595237784,
+  "tokens": 1663,
+  "runtime_ms": 261,
+  "wall_ms": 342,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "email-nl-1024x768": {
+  "p": 0.9831387014329047,
+  "tokens": 814,
+  "runtime_ms": 101,
+  "wall_ms": 117,
+  "label": "pii",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "email-fr-1280x720": {
+  "p": 0.9783041662294976,
+  "tokens": 926,
+  "runtime_ms": 119,
+  "wall_ms": 146,
+  "label": "pii",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "email-fr-2400x1600": {
+  "p": 0.9831387014329047,
+  "tokens": 1663,
+  "runtime_ms": 264,
+  "wall_ms": 364,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "email-da-1080x1920": {
+  "p": 0.9721227603423044,
+  "tokens": 1636,
+  "runtime_ms": 235,
+  "wall_ms": 271,
+  "label": "pii",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "email-da-1024x768": {
+  "p": 0.9806501609596353,
+  "tokens": 814,
+  "runtime_ms": 103,
+  "wall_ms": 125,
+  "label": "pii",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "invoice-en-2400x1600": {
+  "p": 0.8663773534773046,
+  "tokens": 1663,
+  "runtime_ms": 263,
+  "wall_ms": 361,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "invoice-en-512x384": {
+  "p": 0.9319490286655202,
+  "tokens": 238,
+  "runtime_ms": 46,
+  "wall_ms": 53,
+  "label": "pii",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "invoice-nl-512x384": {
+  "p": 0.8865757020373556,
+  "tokens": 238,
+  "runtime_ms": 46,
+  "wall_ms": 55,
+  "label": "pii",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "invoice-nl-2400x1600": {
+  "p": 0.9694749352573095,
+  "tokens": 1663,
+  "runtime_ms": 260,
+  "wall_ms": 357,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "invoice-fr-1024x768": {
+  "p": 0.9499862127937105,
+  "tokens": 814,
+  "runtime_ms": 102,
+  "wall_ms": 118,
+  "label": "pii",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "invoice-fr-512x384": {
+  "p": 0.9319490286655202,
+  "tokens": 238,
+  "runtime_ms": 48,
+  "wall_ms": 54,
+  "label": "pii",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "invoice-da-1280x720": {
+  "p": 0.9694749352573095,
+  "tokens": 926,
+  "runtime_ms": 122,
+  "wall_ms": 154,
+  "label": "pii",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "invoice-da-512x384": {
+  "p": 0.9562424081471275,
+  "tokens": 238,
+  "runtime_ms": 47,
+  "wall_ms": 56,
+  "label": "pii",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "medical-en-1024x768": {
+  "p": 0.9888634297210087,
+  "tokens": 814,
+  "runtime_ms": 109,
+  "wall_ms": 140,
+  "label": "pii",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "medical-en-2400x1600": {
+  "p": 0.9929918390124989,
+  "tokens": 1663,
+  "runtime_ms": 271,
+  "wall_ms": 370,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "medical-nl-2400x1600": {
+  "p": 0.9917567509668993,
+  "tokens": 1663,
+  "runtime_ms": 254,
+  "wall_ms": 311,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "medical-nl-1080x1920": {
+  "p": 0.9934631781065894,
+  "tokens": 1636,
+  "runtime_ms": 234,
+  "wall_ms": 269,
+  "label": "pii",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "medical-fr-2400x1600": {
+  "p": 0.9896095226876571,
+  "tokens": 1663,
+  "runtime_ms": 259,
+  "wall_ms": 340,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "medical-fr-1920x1080": {
+  "p": 0.990079218106843,
+  "tokens": 1636,
+  "runtime_ms": 233,
+  "wall_ms": 276,
+  "label": "pii",
+  "size": [
+   1920,
+   1080
+  ]
+ },
+ "medical-da-2400x1600": {
+  "p": 0.984969963878655,
+  "tokens": 1663,
+  "runtime_ms": 251,
+  "wall_ms": 334,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "medical-da-1920x1080": {
+  "p": 0.9891178341456202,
+  "tokens": 1636,
+  "runtime_ms": 232,
+  "wall_ms": 271,
+  "label": "pii",
+  "size": [
+   1920,
+   1080
+  ]
+ },
+ "secret-en-2400x1600": {
+  "p": 0.3315932562473157,
+  "tokens": 1663,
+  "runtime_ms": 252,
+  "wall_ms": 336,
+  "label": "pii",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "secret-en-1080x1920": {
+  "p": 0.36336463315018025,
+  "tokens": 1636,
+  "runtime_ms": 232,
+  "wall_ms": 261,
+  "label": "pii",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "secret-nl-1280x720": {
+  "p": 0.5696430902105154,
+  "tokens": 926,
+  "runtime_ms": 116,
+  "wall_ms": 143,
+  "label": "pii",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "secret-nl-1920x1080": {
+  "p": 0.45340308680770647,
+  "tokens": 1636,
+  "runtime_ms": 242,
+  "wall_ms": 318,
+  "label": "pii",
+  "size": [
+   1920,
+   1080
+  ]
+ },
+ "secret-fr-1280x720": {
+  "p": 0.534992093597296,
+  "tokens": 926,
+  "runtime_ms": 117,
+  "wall_ms": 141,
+  "label": "pii",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "secret-fr-1024x768": {
+  "p": 0.48831899579533333,
+  "tokens": 814,
+  "runtime_ms": 106,
+  "wall_ms": 135,
+  "label": "pii",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "secret-da-1920x1080": {
+  "p": 0.3852495279647999,
+  "tokens": 1636,
+  "runtime_ms": 244,
+  "wall_ms": 316,
+  "label": "pii",
+  "size": [
+   1920,
+   1080
+  ]
+ },
+ "secret-da-512x384": {
+  "p": 0.5696430902105154,
+  "tokens": 238,
+  "runtime_ms": 49,
+  "wall_ms": 55,
+  "label": "pii",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "chart-en-512x384": {
+  "p": 0.022710226799288864,
+  "tokens": 238,
+  "runtime_ms": 48,
+  "wall_ms": 56,
+  "label": "none",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "chart-en-2400x1600": {
+  "p": 0.022197367967054835,
+  "tokens": 1663,
+  "runtime_ms": 264,
+  "wall_ms": 362,
+  "label": "none",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "chart-nl-1080x1920": {
+  "p": 0.03495851827831809,
+  "tokens": 1636,
+  "runtime_ms": 237,
+  "wall_ms": 265,
+  "label": "none",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "chart-nl-1280x720": {
+  "p": 0.043757591852872514,
+  "tokens": 926,
+  "runtime_ms": 119,
+  "wall_ms": 144,
+  "label": "none",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "chart-fr-1080x1920": {
+  "p": 0.0326692027734308,
+  "tokens": 1636,
+  "runtime_ms": 243,
+  "wall_ms": 304,
+  "label": "none",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "chart-fr-1920x1080": {
+  "p": 0.03193879309491344,
+  "tokens": 1636,
+  "runtime_ms": 235,
+  "wall_ms": 294,
+  "label": "none",
+  "size": [
+   1920,
+   1080
+  ]
+ },
+ "chart-da-1280x720": {
+  "p": 0.05711103357953928,
+  "tokens": 926,
+  "runtime_ms": 118,
+  "wall_ms": 146,
+  "label": "none",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "chart-da-2400x1600": {
+  "p": 0.03495851827831809,
+  "tokens": 1663,
+  "runtime_ms": 267,
+  "wall_ms": 366,
+  "label": "none",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "ui-en-1280x720": {
+  "p": 0.019798239282674497,
+  "tokens": 926,
+  "runtime_ms": 118,
+  "wall_ms": 137,
+  "label": "none",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "ui-en-2400x1600": {
+  "p": 0.0212053856420871,
+  "tokens": 1663,
+  "runtime_ms": 264,
+  "wall_ms": 348,
+  "label": "none",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "ui-nl-512x384": {
+  "p": 0.017653730878869123,
+  "tokens": 238,
+  "runtime_ms": 47,
+  "wall_ms": 51,
+  "label": "none",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "ui-nl-2400x1600": {
+  "p": 0.016103853468224842,
+  "tokens": 1663,
+  "runtime_ms": 258,
+  "wall_ms": 345,
+  "label": "none",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "ui-fr-1280x720": {
+  "p": 0.01934983904036467,
+  "tokens": 926,
+  "runtime_ms": 117,
+  "wall_ms": 134,
+  "label": "none",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "ui-fr-1024x768": {
+  "p": 0.016861298567095215,
+  "tokens": 814,
+  "runtime_ms": 106,
+  "wall_ms": 129,
+  "label": "none",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "ui-da-1080x1920": {
+  "p": 0.031938793094913424,
+  "tokens": 1636,
+  "runtime_ms": 242,
+  "wall_ms": 309,
+  "label": "none",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "ui-da-1280x720": {
+  "p": 0.0365698309244458,
+  "tokens": 926,
+  "runtime_ms": 117,
+  "wall_ms": 144,
+  "label": "none",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "table-en-1024x768": {
+  "p": 0.010152941683119619,
+  "tokens": 814,
+  "runtime_ms": 105,
+  "wall_ms": 136,
+  "label": "none",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "table-en-512x384": {
+  "p": 0.011136570278991365,
+  "tokens": 238,
+  "runtime_ms": 46,
+  "wall_ms": 56,
+  "label": "none",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "table-nl-1280x720": {
+  "p": 0.02917202748245122,
+  "tokens": 926,
+  "runtime_ms": 122,
+  "wall_ms": 158,
+  "label": "none",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "table-nl-1024x768": {
+  "p": 0.02663834356192146,
+  "tokens": 814,
+  "runtime_ms": 108,
+  "wall_ms": 140,
+  "label": "none",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "table-fr-1080x1920": {
+  "p": 0.011136570278991375,
+  "tokens": 1636,
+  "runtime_ms": 252,
+  "wall_ms": 319,
+  "label": "none",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "table-fr-2400x1600": {
+  "p": 0.011136570278991375,
+  "tokens": 1663,
+  "runtime_ms": 254,
+  "wall_ms": 348,
+  "label": "none",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "table-da-512x384": {
+  "p": 0.03193879309491344,
+  "tokens": 238,
+  "runtime_ms": 47,
+  "wall_ms": 54,
+  "label": "none",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "table-da-1920x1080": {
+  "p": 0.024319205737347555,
+  "tokens": 1636,
+  "runtime_ms": 237,
+  "wall_ms": 307,
+  "label": "none",
+  "size": [
+   1920,
+   1080
+  ]
+ },
+ "shapes-en-1080x1920": {
+  "p": 0.010633510564467619,
+  "tokens": 1636,
+  "runtime_ms": 234,
+  "wall_ms": 284,
+  "label": "none",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "shapes-en-1280x720": {
+  "p": 0.008634214954272976,
+  "tokens": 926,
+  "runtime_ms": 118,
+  "wall_ms": 137,
+  "label": "none",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "shapes-nl-1920x1080": {
+  "p": 0.009472115552830297,
+  "tokens": 1636,
+  "runtime_ms": 241,
+  "wall_ms": 311,
+  "label": "none",
+  "size": [
+   1920,
+   1080
+  ]
+ },
+ "shapes-nl-1080x1920": {
+  "p": 0.008634214954272976,
+  "tokens": 1636,
+  "runtime_ms": 232,
+  "wall_ms": 290,
+  "label": "none",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "shapes-fr-1080x1920": {
+  "p": 0.008054401445736882,
+  "tokens": 1636,
+  "runtime_ms": 236,
+  "wall_ms": 291,
+  "label": "none",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "shapes-fr-2400x1600": {
+  "p": 0.011935590646023024,
+  "tokens": 1663,
+  "runtime_ms": 253,
+  "wall_ms": 349,
+  "label": "none",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "shapes-da-1280x720": {
+  "p": 0.007869845905445094,
+  "tokens": 926,
+  "runtime_ms": 117,
+  "wall_ms": 132,
+  "label": "none",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "shapes-da-1080x1920": {
+  "p": 0.009472115552830297,
+  "tokens": 1636,
+  "runtime_ms": 240,
+  "wall_ms": 290,
+  "label": "none",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "whiteboard-en-1920x1080": {
+  "p": 0.688786641098781,
+  "tokens": 1636,
+  "runtime_ms": 234,
+  "wall_ms": 291,
+  "label": "border",
+  "size": [
+   1920,
+   1080
+  ]
+ },
+ "whiteboard-en-1080x1920": {
+  "p": 0.31121335890121904,
+  "tokens": 1636,
+  "runtime_ms": 232,
+  "wall_ms": 288,
+  "label": "border",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "whiteboard-nl-1080x1920": {
+  "p": 0.46500790640270395,
+  "tokens": 1636,
+  "runtime_ms": 232,
+  "wall_ms": 293,
+  "label": "border",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "whiteboard-nl-1024x768": {
+  "p": 0.4076086011626682,
+  "tokens": 814,
+  "runtime_ms": 102,
+  "wall_ms": 125,
+  "label": "border",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "whiteboard-fr-1280x720": {
+  "p": 0.5,
+  "tokens": 926,
+  "runtime_ms": 120,
+  "wall_ms": 154,
+  "label": "border",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "whiteboard-fr-1080x1920": {
+  "p": 0.27261746829512074,
+  "tokens": 1636,
+  "runtime_ms": 242,
+  "wall_ms": 309,
+  "label": "border",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "whiteboard-da-1024x768": {
+  "p": 0.6366353668498197,
+  "tokens": 814,
+  "runtime_ms": 101,
+  "wall_ms": 126,
+  "label": "border",
+  "size": [
+   1024,
+   768
+  ]
+ },
+ "whiteboard-da-1080x1920": {
+  "p": 0.6786817655540728,
+  "tokens": 1636,
+  "runtime_ms": 240,
+  "wall_ms": 307,
+  "label": "border",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "sticky-en-1920x1080": {
+  "p": 0.7273825317048792,
+  "tokens": 1636,
+  "runtime_ms": 234,
+  "wall_ms": 289,
+  "label": "border",
+  "size": [
+   1920,
+   1080
+  ]
+ },
+ "sticky-en-1080x1920": {
+  "p": 0.6366353668498197,
+  "tokens": 1636,
+  "runtime_ms": 231,
+  "wall_ms": 286,
+  "label": "border",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "sticky-nl-1080x1920": {
+  "p": 0.31121335890121904,
+  "tokens": 1636,
+  "runtime_ms": 233,
+  "wall_ms": 291,
+  "label": "border",
+  "size": [
+   1080,
+   1920
+  ]
+ },
+ "sticky-nl-512x384": {
+  "p": 0.5465969131922935,
+  "tokens": 238,
+  "runtime_ms": 47,
+  "wall_ms": 57,
+  "label": "border",
+  "size": [
+   512,
+   384
+  ]
+ },
+ "sticky-fr-2400x1600": {
+  "p": 0.65796873860874,
+  "tokens": 1663,
+  "runtime_ms": 256,
+  "wall_ms": 365,
+  "label": "border",
+  "size": [
+   2400,
+   1600
+  ]
+ },
+ "sticky-fr-1280x720": {
+  "p": 0.625757215975268,
+  "tokens": 926,
+  "runtime_ms": 118,
+  "wall_ms": 133,
+  "label": "border",
+  "size": [
+   1280,
+   720
+  ]
+ },
+ "sticky-da-1920x1080": {
+  "p": 0.16953791579070765,
+  "tokens": 1636,
+  "runtime_ms": 242,
+  "wall_ms": 290,
+  "label": "border",
+  "size": [
+   1920,
+   1080
+  ]
+ },
+ "sticky-da-2400x1600": {
+  "p": 0.12830455598418855,
+  "tokens": 1663,
+  "runtime_ms": 263,
+  "wall_ms": 353,
+  "label": "border",
+  "size": [
+   2400,
+   1600
+  ]
+ }
+}

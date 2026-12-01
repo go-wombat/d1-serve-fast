@@ -1,0 +1,28 @@
+== bidirectional attention, ms (heads 16, kv heads 4, head size 128; vision: 16 x 64)
+language 13k tokens: flash_attention 12.898, cudnn_attention 13.261, efficient_attention 23.325
+language 3.3k: flash_attention 0.860, cudnn_attention 0.862, efficient_attention 1.522
+language 860: flash_attention 0.120, cudnn_attention 0.127, efficient_attention 0.160
+vision 6,360 patches: flash_attention 1.609, cudnn_attention 1.598, efficient_attention 2.676
+== BF16 matmul (no FP8 tensor cores on this GPU, so the server runs BF16), ms and TFLOPS
+M=13047 q/k/v/gate         1.455 ms   113.5 TFLOPS   100.8 GB/s
+M=13047 conv in_proj       2.708 ms   121.3 TFLOPS    88.2 GB/s
+M=13047 o_proj, out_proj   0.968 ms   113.1 TFLOPS   119.1 GB/s
+M=13047 MLP w1/w3          7.236 ms   113.4 TFLOPS    71.5 GB/s
+M=13047 MLP w2             3.564 ms   115.2 TFLOPS    80.1 GB/s
+M= 3297 q/k/v/gate         0.428 ms    97.4 TFLOPS   108.7 GB/s
+M= 3297 conv in_proj       0.835 ms    99.4 TFLOPS    94.9 GB/s
+M= 3297 o_proj, out_proj   0.318 ms    86.8 TFLOPS   111.1 GB/s
+M= 3297 MLP w1/w3          1.925 ms   107.8 TFLOPS    92.3 GB/s
+M= 3297 MLP w2             1.051 ms    98.6 TFLOPS    90.9 GB/s
+M=  859 q/k/v/gate         0.180 ms    60.5 TFLOPS   119.6 GB/s
+M=  859 conv in_proj       0.217 ms    99.8 TFLOPS   181.2 GB/s
+M=  859 o_proj, out_proj   0.124 ms    58.1 TFLOPS   124.4 GB/s
+M=  859 MLP w1/w3          0.507 ms   106.5 TFLOPS   183.0 GB/s
+M=  859 MLP w2             0.407 ms    66.3 TFLOPS   118.2 GB/s
+M=   90 q/k/v/gate         0.070 ms    16.2 TFLOPS   193.2 GB/s
+M=   90 conv in_proj       0.090 ms    25.1 TFLOPS   295.2 GB/s
+M=   90 o_proj, out_proj   0.047 ms    15.9 TFLOPS   192.2 GB/s
+M=   90 MLP w1/w3          0.168 ms    33.7 TFLOPS   393.1 GB/s
+M=   90 MLP w2             0.095 ms    29.8 TFLOPS   349.8 GB/s
+== the MLP's w1/w3 matmul at 13k tokens for 6 s, TFLOPS each 0.5 s
+112 109 111 109 112 110 112 110 111 110 111 110 TFLOPS

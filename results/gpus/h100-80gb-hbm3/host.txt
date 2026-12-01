@@ -1,0 +1,1 @@
+Runpod secure cloud pod, 20 vCPUs of an Intel Xeon Platinum 8468

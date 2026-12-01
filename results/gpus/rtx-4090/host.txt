@@ -1,0 +1,1 @@
+Runpod secure cloud pod, 16 vCPUs of an AMD Ryzen 9 7950X

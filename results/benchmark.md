@@ -1,5 +1,9 @@
 # Benchmark
 
+The runs made while the server was built, on the RTX PRO 2000, against the checkpoint's engine with FP8 and with this
+server's `--quant none` as the decision reference. Every GPU under one protocol, against the checkpoint's own engine
+(BF16) on the same GPU, is in [gpus.md](gpus.md).
+
 ## Setup
 
 - **GPU:** NVIDIA RTX PRO 2000 Blackwell (sm_120), 16 GB, 288 GB/s, 70 W power limit.

@@ -148,6 +148,7 @@ def main():
         print(f"--quant {args.quant} is not available on this GPU (compute capability {capability[0]}.{capability[1]}): "
               f"--quant {quant}", flush=True)
         args.quant = quant
+    precision = 'BF16' if args.quant == 'none' else 'FP8'
     # Every shape a request can bring is compiled during the warm-up, never during a request (a runtime compile
     # held a batch for 44 s): no size tied to another by an accidental equality (duck sizing tied the batch size
     # to a two-element plan tensor), and room for every warmed graph before dynamo would fall back to eager.
@@ -243,7 +244,7 @@ def main():
             activation_dtype=torch.float8_e4m3fn, weight_dtype=torch.float8_e4m3fn, granularity=PerRow(),
             activation_value_lb=1e-12), filter_fn=vision_eligible)
         torch.cuda.empty_cache()
-    print('FP8 image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
+    print(f'{precision} image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
           flush=True)
 
     if args.fp8_attention:
@@ -369,7 +370,7 @@ def main():
     if args.quant != 'none' and not fp8_ops and not (graphs is not None and graphs.replays):
         raise RuntimeError('No real FP8 GEMM was observed in the model')
     if response['answers']['check']['choice'] != 'blue':
-        raise RuntimeError('FP8 startup decision check failed')
+        raise RuntimeError(f'{precision} startup decision check failed')
     gc.collect()
     torch.cuda.empty_cache()
     recipe = ('bf16' if args.quant == 'none' else
@@ -390,7 +391,7 @@ def main():
         'script_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'native_max_pixels': model.engine.max_pixels, 'checkpoint': 'LiquidAI/d1-2B',
     }
-    print(json.dumps({'model': 'd1', 'precision': 'FP8', 'quantization': report}), flush=True)
+    print(json.dumps({'model': 'd1', 'precision': precision, 'quantization': report}), flush=True)
     jobs = Queue()
     batch_wait = args.batch_wait_ms / 1000
 
@@ -468,7 +469,7 @@ def main():
             if 'Transfer-Encoding' in self.headers or self.headers.get('Content-Length', '0') != '0':
                 self.close_connection = True
             if self.path == '/health':
-                self.respond(200, {'status': 'ok', 'model': 'd1', 'precision': 'FP8', 'quantization': report})
+                self.respond(200, {'status': 'ok', 'model': 'd1', 'precision': precision, 'quantization': report})
             else:
                 self.respond(404, {'error': 'Not found'})
 
@@ -499,7 +500,7 @@ def main():
                         'data:image/png;base64,', 'data:image/webp;base64,')) for image in images):
                     raise ValueError('Images must be embedded JPEG, PNG or WebP')
                 response, runtime_ms, batch_size = submit_d1_request(request)
-                response.update(runtime_ms=runtime_ms, precision='FP8', quantization_recipe=recipe)
+                response.update(runtime_ms=runtime_ms, precision=precision, quantization_recipe=recipe)
                 self.respond(200, response, batch_size)
             except ValueError as exc:
                 if not consumed_body:
@@ -515,7 +516,7 @@ def main():
                 self.respond(502, {'error': 'Inference failed: ' + type(exc).__name__})
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f'Ready: d1 FP8 on {args.host}:{args.port}', flush=True)
+    print(f'Ready: d1 {precision} on {args.host}:{args.port}', flush=True)
     server.serve_forever()
 
 

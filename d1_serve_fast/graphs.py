@@ -5,9 +5,9 @@ causally on its sliding-window and convolution layers. Up to `max_rows` such req
 one row (prepacking: no padding between them, one pass over the weights for all) and padded at its end to a length
 bucket. Each request, and the padding, is its own varlen segment (`cu`): full attention reads within a segment both
 ways, sliding attention causally within it and its window, the convolution never reads across a segment's start,
-and rotary positions restart at each segment. A request alone is the same with one segment. Shapes are then fixed per
-bucket, so each bucket's forward is compiled (inductor fuses it as the engine's own compile does) and captured once,
-then replayed with its inputs copied into the graph's buffers.
+and rotary positions restart at each segment. A request alone is the same with one segment. The forward is compiled
+once for any length (inductor fuses it as the engine's own compile does), captured once per bucket, and replayed with
+its inputs copied into the graph's buffers.
 
 Only the answer slots' hidden states leave the graph, and only the readout's option tokens are projected (the
 softmax over the options cancels the vocabulary's log-sum-exp); the engine's own pass, which takes anything else
@@ -50,9 +50,10 @@ class GraphPath:
             raise ValueError('the packed convolution assumes conv_bias false')
         self.original = self.engine._slot_logits
         self.run = self.forward
-        if compile:  # one graph per bucket, under the inductor options the engine compiles with (`freezing`)
+        if compile:  # under the inductor options the engine compiles with (`freezing`); the length is dynamic, so
+            # every bucket captures the one compile (a compile per bucket took about a minute on an RTX 4090)
             under = sys.modules[package + '.runner']._under
-            self.run = under(getattr(model, 'compile_options', None), torch.compile(self.forward, dynamic=False))
+            self.run = under(getattr(model, 'compile_options', None), torch.compile(self.forward))
         self.graphs: dict = {}
         self.pool = None
         self.replays = 0
@@ -153,7 +154,8 @@ class GraphPath:
         y = c_ * out.to(hs.dtype)
         return conv.out_proj(y.transpose(-1, -2).contiguous())
 
-    def forward(self, ids, cu, pos, slots, length: int):
+    def forward(self, ids, cu, pos, slots):
+        length = ids.shape[1]
         h = self.lm.embed_tokens(ids)
         for layer, kind in zip(self.lm.layers, self.kinds):
             x = layer.operator_norm(h)
@@ -178,15 +180,17 @@ class GraphPath:
         cu = torch.tensor([0, length - 1] + [length] * self.max_rows, dtype=torch.int32, device=self.device)
         pos = torch.arange(length, device=self.device)[None]
         slots = torch.zeros(self.max_slots, dtype=torch.long, device=self.device)
+        torch._dynamo.mark_dynamic(ids, 1)
+        torch._dynamo.mark_dynamic(pos, 1)
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):  # kernels chosen and workspaces made outside the capture
             for _ in range(2):
-                self.run(ids, cu, pos, slots, length)
+                self.run(ids, cu, pos, slots)
         torch.cuda.current_stream().wait_stream(side)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=self.pool):
-            out = self.run(ids, cu, pos, slots, length)
+            out = self.run(ids, cu, pos, slots)
         self.graphs[length] = (graph, ids, cu, pos, slots, out)
         return self.graphs[length]
 

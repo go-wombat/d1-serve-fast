@@ -1,12 +1,13 @@
-"""The README's speed chart, from the scored runs in results/runs: for each kind of request, how many times sooner the
-client has the answer than with the checkpoint's engine. Writes docs/speed-light.svg and docs/speed-dark.svg.
-python docs/make_chart.py"""
+"""The README's speed chart, from the RTX PRO 2000's runs in results/gpus (bench/run_gpu.sh): for each kind of
+request, how many times sooner the client has the answer than with the checkpoint's own engine on the same GPU.
+Writes docs/speed-light.svg and docs/speed-dark.svg. python docs/make_chart.py"""
 import json
+import math
 import statistics
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RUNS = ROOT / "results" / "runs"
+RUNS = ROOT / "results" / "gpus" / "rtx-pro-2000-blackwell"
 
 THEMES = {  # GitHub's own light and dark page colors, so the chart sits on the page
     "light": {"bg": "#ffffff", "bar": "#0969da", "text": "#1f2328", "muted": "#59636e", "grid": "#d1d9e0"},
@@ -16,7 +17,7 @@ FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-se
 
 
 def rows():
-    before, after = (json.load(open(RUNS / f"{name}.speed.json")) for name in ("original", "d1-serve-fast"))
+    before, after = (json.load(open(RUNS / f"{name}.speed.json")) for name in ("stock", "release"))
     out = []
     for words, label in (("5", "Short text, 54 tokens"), ("750", "Text, 829 tokens"), ("3000", "Text, 3,187 tokens"),
                          ("12000", "Text, 12,568 tokens")):
@@ -27,7 +28,7 @@ def rows():
         runs = list(json.load(open(RUNS / f"{name}.pictures.json")).values())[1:]
         return statistics.median(v["wall_ms"] for v in runs if v["size"] == [1920, 1080])
 
-    out.append(("Picture, 1920×1080", picture("original"), picture("d1-serve-fast")))
+    out.append(("Picture, 1920×1080", picture("stock"), picture("release")))
     return out
 
 
@@ -39,7 +40,7 @@ def svg(theme, data):
     c = THEMES[theme]
     width, left, right, top, row = 820, 200, 610, 92, 42
     height = top + row * len(data) + 34
-    top_x = 16
+    top_x = 5 * math.ceil(max(b / a for _, b, a in data) / 5 + 0.15)
     x = lambda v: left + (right - left) * v / top_x  # noqa: E731
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
            f'role="img" aria-labelledby="t d" font-family="{FONT}">',
@@ -50,8 +51,8 @@ def svg(theme, data):
            f'<text x="24" y="36" font-size="20" font-weight="600" fill="{c["text"]}">How many times sooner the answer '
            f'arrives</text>',
            f'<text x="24" y="60" font-size="13" fill="{c["muted"]}">d1-serve-fast against the checkpoint\'s engine '
-           f'with FP8, time until the client has the answer, RTX PRO 2000 Blackwell (70 W)</text>']
-    for t in (1, 5, 10, 15):
+           f'(BF16, eager), time until the client has the answer, RTX PRO 2000 Blackwell (70 W)</text>']
+    for t in [1] + list(range(5, top_x + 1, 5)):
         out.append(f'<line x1="{x(t):.1f}" y1="{top - 10}" x2="{x(t):.1f}" y2="{top + row * len(data) - 8}" '
                    f'stroke="{c["grid"]}" stroke-width="1"/>')
         out.append(f'<text x="{x(t):.1f}" y="{top + row * len(data) + 10}" font-size="12" fill="{c["muted"]}" '

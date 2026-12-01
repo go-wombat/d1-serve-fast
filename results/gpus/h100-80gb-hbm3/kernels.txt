@@ -1,0 +1,28 @@
+== bidirectional attention, ms (heads 16, kv heads 4, head size 128; vision: 16 x 64)
+language 13k tokens: flash_attention 3.880, cudnn_attention 2.248, efficient_attention 7.818
+language 3.3k: flash_attention 0.332, cudnn_attention 0.205, efficient_attention 0.610
+language 860: flash_attention 0.044, cudnn_attention 0.033, efficient_attention 0.068
+vision 6,360 patches: flash_attention 0.631, cudnn_attention 0.458, efficient_attention 1.401
+== FP8 rowwise matmul (torch._scaled_mm, as torchao runs the linears), ms and TFLOPS
+M=13047 q/k/v/gate         0.142 ms  1160.7 TFLOPS   799.2 GB/s
+M=13047 conv in_proj       0.240 ms  1366.4 TFLOPS   830.8 GB/s
+M=13047 o_proj, out_proj   0.093 ms  1181.0 TFLOPS   910.3 GB/s
+M=13047 MLP w1/w3          0.563 ms  1457.8 TFLOPS   815.1 GB/s
+M=13047 MLP w2             0.290 ms  1413.1 TFLOPS   583.2 GB/s
+M= 3297 q/k/v/gate         0.048 ms   860.8 TFLOPS   690.2 GB/s
+M= 3297 conv in_proj       0.079 ms  1054.0 TFLOPS   760.3 GB/s
+M= 3297 o_proj, out_proj   0.042 ms   660.8 TFLOPS   584.2 GB/s
+M= 3297 MLP w1/w3          0.164 ms  1261.1 TFLOPS   848.1 GB/s
+M= 3297 MLP w2             0.096 ms  1080.7 TFLOPS   568.5 GB/s
+M=  859 q/k/v/gate         0.029 ms   368.7 TFLOPS   454.3 GB/s
+M=  859 conv in_proj       0.040 ms   539.6 TFLOPS   621.4 GB/s
+M=  859 o_proj, out_proj   0.024 ms   299.0 TFLOPS   393.1 GB/s
+M=  859 MLP w1/w3          0.062 ms   868.8 TFLOPS   958.2 GB/s
+M=  859 MLP w2             0.037 ms   736.9 TFLOPS   704.7 GB/s
+M=   90 q/k/v/gate         0.023 ms    50.4 TFLOPS   312.7 GB/s
+M=   90 conv in_proj       0.022 ms   101.3 TFLOPS   620.2 GB/s
+M=   90 o_proj, out_proj   0.023 ms    33.0 TFLOPS   207.8 GB/s
+M=   90 MLP w1/w3          0.025 ms   224.8 TFLOPS  1366.2 GB/s
+M=   90 MLP w2             0.035 ms    80.3 TFLOPS   476.1 GB/s
+== the MLP's w1/w3 matmul at 13k tokens for 6 s, TFLOPS each 0.5 s
+1344 1201 1309 1216 1306 1219 1304 1219 1292 1230 1292 1240 TFLOPS

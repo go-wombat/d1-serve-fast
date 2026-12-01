@@ -1,0 +1,1 @@
+Office workstation, 20 threads of an Intel Core i7-12700; two other model servers held 9 GB of the GPU memory

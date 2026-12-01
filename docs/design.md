@@ -1,8 +1,9 @@
 # Design notes
 
-What d1-serve-fast changes in the checkpoint's engine, why, and what was measured. All numbers are from an NVIDIA
-RTX PRO 2000 Blackwell (sm_120, 16 GB, 288 GB/s, 70 W) with PyTorch 2.14, torchao 0.17 and Triton 3.8; see
-[results/benchmark.md](../results/benchmark.md) for the full tables.
+What d1-serve-fast changes in the checkpoint's engine, why, and what was measured. The numbers are from an NVIDIA
+RTX PRO 2000 Blackwell (sm_120, 16 GB, 288 GB/s, 70 W) with PyTorch 2.14, torchao 0.17 and Triton 3.8
+([results/benchmark.md](../results/benchmark.md)), except [On other GPUs](#on-other-gpus)
+([results/gpus.md](../results/gpus.md)).
 
 ## Where the time goes
 
@@ -62,7 +63,11 @@ nano-vllm-prefillonly [2]. Each request, and the padding, is its own segment:
 
 Four short texts at once take 10–15 ms instead of four times 7. A lone text above 511 tokens runs the engine's
 compiled pass instead: its padding to a bucket cost more than the launches a graph saves (1,609 tokens: 78 ms in a
-graph, 64 ms without).
+graph, 64 ms without). On other GPUs the balance differs; see [On other GPUs](#on-other-gpus).
+
+The graphs' forward is compiled once with the length dynamic, and each bucket captures a graph of that one compile.
+Compiled per bucket, as in 0.1.1, every bucket was another compile of about a minute on an RTX 4090, most of a
+first start's warm-up (946 against 401 s, at the same speed).
 
 Requests that cannot be packed (pictures, several questions, more than 1,024 tokens together) still run as one
 padded batch of the engine. With very different lengths that is slower than running them one by one (four texts of
@@ -104,6 +109,39 @@ In a batch of requests of different lengths, most answers were NaN. torchao's FP
 bound, the convolution layers zero the padded positions, and an all-zero row got the scale 0 and the values 0/0.
 The NaN in a padded value reached the real tokens through the sliding-window attention, where a masked
 probability of 0 still multiplies it. Activation scales now have a lower bound of 1e-12, which no real row reaches.
+
+## On other GPUs
+
+The same tests on an RTX 4090 (Ada, sm_89), an A40 (Ampere, sm_86, so BF16) and an H100 (Hopper, sm_90), against the
+checkpoint's own engine on each: [results/gpus.md](../results/gpus.md). What differs from GPU to GPU:
+
+- **Fast accumulation in the FP8 matmuls.** On the RTX 4090, torch's rowwise FP8 matmul runs at 80 TFLOPS without
+  it and at 275 with it (BF16: 161); on sm_120 it makes no difference. torchao turns it on by default, so the server
+  runs at the fast rate; `bench/kernels.py` measured without it before 0.1.2.
+- **Attention.** On the H100, cuDNN's attention takes 2.3 ms at 13k tokens against FlashAttention 2's 3.9, and
+  PyTorch already picks cuDNN for SDPA there (the engine's full-attention layers, the vision encoder). On the
+  RTX 4090 and the A40 the two are level. The graphs and the sliding-window layers call FlashAttention 2 directly.
+- **Where a lone text's graph pays.** A graph saves the engine's kernel launches and costs its bucket's padding and
+  the last two layers for every token. A faster GPU or a slower host CPU makes the launches weigh more. Lone texts by
+  length (`bench/sweep.py`):
+  - on the RTX 4090 and the A40, as on the RTX PRO 2000, graphs above 512 tokens gain nothing: 0 to 3% from 512 to
+    1,023 tokens, and 2–7% slower above;
+  - on the H100 they win at every length up to 4,096 (`--graph-max-tokens 4097` and buckets up to 4096): 30% from
+    512 to 1,023 tokens, 18% above (517 tokens 7 → 5 ms, 1,015 tokens 9.5 → 7, 2,035 tokens 14 → 11).
+
+  Choosing this at startup from timings was tried and is not reliable yet: on the RTX 4090 it took graphs for
+  1,100–2,500 tokens, where the sweep then measured them slower.
+- **Batches of eight** (`--max-batch 8`): eight texts at once 20 → 17 ms on the RTX 4090 and 16.7 → 15.5 ms on the
+  H100; no change on the A40, which is compute-bound.
+- **The warm-up** is compilation, mostly on one CPU thread, so it follows the host: from an empty cache 401 s on the
+  RTX 4090's Ryzen 9 7950X and 296 s on the A40's Xeon Gold 6342 (0.1.1: 946 and 522 s); 0.1.1 took 1,629 s on the
+  H100's Xeon Platinum 8468.
+
+On the FP8 GPUs the borderline set moves 27–37 decisions against BF16 on the same GPU, all where BF16 gives 0.42 to
+0.57. For scale: BF16 on two GPUs differs by 3–4 decisions there, two kernel variants of the same FP8 server by 23–26,
+and the same server sent the set four at once twice by 7, as different requests meet in a batch (alone it repeats
+exactly). The largest change on a picture is on the H100: 0.13, one picture of a configuration with secrets from
+0.40 to above 0.5.
 
 ## Tested and left off
 

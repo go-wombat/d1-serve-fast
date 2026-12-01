@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.2 — 2026-12-01
+
+- The CUDA graphs' forward is compiled once for every length instead of once per bucket: a first start's warm-up
+  946 → 401 s on an RTX 4090, 522 → 296 s on an A40, at the same speed.
+- On a GPU without FP8, `/health`, the responses and the startup log say BF16 (they said FP8).
+- `bench/kernels.py` runs BF16 matmuls on a GPU without FP8 (it failed on Ampere), and FP8 matmuls with fast
+  accumulation, as torchao runs them (without it the RTX 4090 showed a third of its rate).
+- One test protocol for every GPU (`bench/run_gpu.sh`, `bench/sweep.py`, `bench/report.py`), and its results on an
+  RTX 4090, an A40, an H100 and the RTX PRO 2000 in `results/gpus.md`.
+
 ## 0.1.1 — 2026-12-01
 
 - `--quant` lowered to what the GPU runs: BF16 below compute capability 8.9, a scale per tensor where torch has no

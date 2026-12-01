@@ -15,7 +15,33 @@ running server.
 | `speed.py --url --out` | server time by text length, and bursts of 2, 4 and 8 requests |
 | `stress.py URL ROUNDS PICTURE_DIR` | random mixes of pictures and texts at once; flags slow or failed rounds |
 | `profile_requests.py OUT [--pictures DIR] -- server args` | where each kind of request spends its time, in-process |
-| `kernels.py` | attention backends, FP8 matmuls and the power cap, without the model |
+| `sweep.py --url --out` | server time of lone texts on a dense grid of 367 to 3,789 tokens, to tune the graph flags |
+| `kernels.py` | attention backends, FP8 (or BF16) matmuls and the power cap, without the model |
+| `run_gpu.sh [PHASE...]` | the protocol below on one GPU, into `results/gpus/<GPU>/` |
+| `report.py` | `results/gpus.md` from every GPU's runs |
 
 All data is synthetic; names, numbers and addresses are made up. The generators are seeded, so they write the same
-sets again. The BF16 reference is this server with `--quant none`.
+sets again. The pictures also depend on the fonts and Pillow: `run_gpu.sh` records a checksum of the set
+(`pictures.sha256`), and decisions on pictures compare across GPUs only when it matches.
+
+## Protocol
+
+Every GPU in [results/gpus.md](../results/gpus.md) ran these steps, in the Dockerfile's packages (`run_gpu.sh setup`
+installs them in a venv; the Docker image has them). The Runpod GPUs ran them with the scripts `run_gpu.sh` was made
+from:
+
+1. **stock**: the checkpoint's own engine as it ships, through this server's HTTP layer: `--quant none --compile none
+   --no-graphs --no-fuse --no-shifted-conv --no-warm` (BF16, eager). It is the speed baseline and the reference for
+   the decisions, on the same GPU, so a GPU's numerics never enter a comparison.
+2. **release**: this server with its defaults, from an empty compile cache; the time until `/health` answers is the
+   warm-up of a first start.
+3. On every run but stock: `sweep.py`; then on every run `speed.py` (bursts: 10 rounds), `score.py` on the five sets
+   (texts, borderline, borderline four at once, long, pictures); then `stress.py` (30 rounds) and the compiles after
+   the warm-up in the server's log (`TORCH_LOGS=recompiles`).
+4. `kernels.py`.
+
+Other flags run the same steps as another named run: `bash bench/run_gpu.sh -- run NAME FLAGS...`. Then
+`python bench/report.py`.
+
+Before this protocol, the development runs on the RTX PRO 2000 (`results/runs/`, `results/benchmark.md`) used
+another reference, this server with `--quant none`, and another baseline, the checkpoint's engine with FP8.

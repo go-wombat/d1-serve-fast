@@ -70,8 +70,11 @@ Compiled per bucket, as in 0.1.1, every bucket was another compile of about a mi
 first start's warm-up (946 against 401 s, at the same speed).
 
 Requests that cannot be packed (pictures, several questions, more than 1,024 tokens together) still run as one
-padded batch of the engine. With very different lengths that is slower than running them one by one (four texts of
-65 to 1,218 tokens: 182 against 88 ms), so splitting such batches is an open improvement.
+padded batch of the engine. With very different lengths that was slower than running them one by one (four texts of
+65 to 1,218 tokens: 182 against 88 ms), and three short texts beside a 12,500-token one ran out of memory on the
+RTX PRO 2000. So waiting requests run shortest first, and a request joins a batch only if it is short (up to 3,000
+characters) or at most twice as long as the batch's first; one that has waited a second runs next whatever its
+size.
 
 ### Only what the answer reads
 
@@ -101,7 +104,10 @@ follow:
 ### The server
 
 A lone request starts at once, without a collection window; requests that arrive while the GPU is busy join the
-next batch. Responses are written without Nagle's delay.
+next batch. Responses are written without Nagle's delay and without a log line each. The listen queue holds 256
+connections (Python's default is 5), binding skips the host-name lookup, and a broken CUDA context ends the process,
+so a supervisor starts it again instead of every later request failing. A JPEG taken turned is turned upright by its
+EXIF orientation before the model sees it.
 
 ### A bug on the way: NaN in batches
 
@@ -118,16 +124,18 @@ checkpoint's own engine on each: [results/gpus.md](../results/gpus.md). What dif
 - **Fast accumulation in the FP8 matmuls.** On the RTX 4090, torch's rowwise FP8 matmul runs at 80 TFLOPS without
   it and at 275 with it (BF16: 161); on sm_120 it makes no difference. torchao turns it on by default, so the server
   runs at the fast rate; `bench/kernels.py` measured without it before 0.1.2.
-- **Attention.** On the H100, cuDNN's attention takes 2.3 ms at 13k tokens against FlashAttention 2's 3.9, and
-  PyTorch already picks cuDNN for SDPA there (the engine's full-attention layers, the vision encoder). On the
-  RTX 4090 and the A40 the two are level. The graphs and the sliding-window layers call FlashAttention 2 directly.
+- **Attention.** On the H100, cuDNN's attention takes 2.3 ms at 13k tokens against FlashAttention 2's 3.9 (on the
+  RTX 4090 and the A40 the two are level). PyTorch would pick cuDNN for SDPA there, but this server turns cuDNN
+  attention off at startup, as it was slower for the vision encoder on sm_120, so on an H100 it runs FlashAttention 2.
+  Letting an H100 use cuDNN is untested.
 - **Where a lone text's graph pays.** A graph saves the engine's kernel launches and costs its bucket's padding and
   the last two layers for every token. A faster GPU or a slower host CPU makes the launches weigh more. Lone texts by
   length (`bench/sweep.py`):
   - on the RTX 4090 and the A40, as on the RTX PRO 2000, graphs above 512 tokens gain nothing: 0 to 3% from 512 to
     1,023 tokens, and 2–7% slower above;
   - on the H100 they win at every length up to 4,096 (`--graph-max-tokens 4097` and buckets up to 4096): 30% from
-    512 to 1,023 tokens, 18% above (517 tokens 7 → 5 ms, 1,015 tokens 9.5 → 7, 2,035 tokens 14 → 11).
+    512 to 1,023 tokens, 18% above (517 tokens 7 → 5 ms, 1,015 tokens 9.5 → 7, 2,035 tokens 14 → 11). The server
+    sets these on an H100 by default (`GRAPH_DEFAULTS`).
 
   Choosing this at startup from timings was tried and is not reliable yet: on the RTX 4090 it took graphs for
   1,100–2,500 tokens, where the sweep then measured them slower.
@@ -152,6 +160,7 @@ exactly). The largest change on a picture is on the H100: 0.13, one picture of a
 | FP8 vision encoder | pictures 15% faster | Twice the probability change on pictures. |
 | cuDNN attention (SDPA) | 24.5 vs 24.3 ms at 13k tokens | No faster than FlashAttention 2 on sm_120; slower for the vision encoder. |
 | CUDA graphs for lone texts above 511 tokens | 829 tokens 38 vs 34 ms | The padding to a bucket costs more than the launches saved. |
+| Programmatic dependent launch in inductor's kernels (`TORCHINDUCTOR_ENABLE_PDL`), as Strata, Basalt and Maya use it | RTX PRO 2000: the same speed, bursts of 2–4 slower (12.5 → 16.1 ms) | No gain on sm_120, and the answers were not the same bits (another compile); not measured on an H100. |
 | Triton FP8 matmuls autotuned by inductor (`max-autotune`, Triton backend only) | — | Inductor offered no choice for the rowwise FP8 matmul here (`NoValidChoicesError`); not pursued, since torch's CUTLASS kernel already runs at 88–123 TFLOPS. |
 
 NVFP4 and FP8 attention stay in `d1_serve_fast/experimental` behind their flags.

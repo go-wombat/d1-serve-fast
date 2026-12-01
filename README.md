@@ -76,10 +76,10 @@ options. A request too large for the GPU's memory gets `503`.
 | Flag | Default | |
 | --- | --- | --- |
 | `--fast-pictures` | off | Picture downscaling on four threads, the processor's resize and normalization on the GPU |
-| `--graph-max-tokens` | 512 | Longest lone text that replays a CUDA graph |
+| `--graph-max-tokens` | by GPU | Longest lone text that replays a CUDA graph: 4097 on an H100, 512 elsewhere |
 | `--batch-wait-ms` | 0 | Time to collect a batch when a request arrives alone |
 | `--max-batch` | 4 | Requests answered in one pass, and packed into one CUDA graph |
-| `--graph-buckets` | `64,128,…,1024` | Token lengths of the CUDA graphs; tune them on another GPU |
+| `--graph-buckets` | by GPU | Token lengths of the CUDA graphs: `64,128,…,4096` on an H100, `64,128,…,1024` elsewhere |
 | `--cpu-threads` | 4 | PyTorch's CPU threads and the picture resize threads |
 | `--quant` | `row` | FP8 scale per `row` or per `tensor`, or `none` for BF16; lowered to what the GPU runs |
 | `--no-graphs`, `--no-warm`, `--compile none` | | Turn off CUDA graphs, the startup warm-up, compilation |
@@ -108,9 +108,9 @@ In short (details, measurements and sources in [docs/design.md](docs/design.md))
   2000 ([Speed](#speed)).
 - About 3 GB of GPU memory at rest, plus room for the longest request or batch.
 - Batches of up to `--max-batch` requests. Graphs serve one-question texts; anything else runs the compiled engine.
-- A batch that cannot be packed into a graph (pictures, several questions, texts over 1,024 tokens together) runs
-  padded to its longest row. Texts of very different lengths then take longer together than one by one: four texts
-  of 65 to 1,218 tokens took 182 ms as one batch against 88 ms one after another (`tests/check_batches.py`).
+- Waiting requests run shortest first, and a request joins a batch only if it is short or at most twice as long as
+  the batch's first, so a long document is not padded together with short texts. A batch that cannot be packed into
+  a graph (pictures, several questions) runs padded to its longest row.
 
 ## License
 

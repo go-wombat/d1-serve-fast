@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.3 — 2026-12-01
+
+- Waiting requests run shortest first, and a request joins a batch only if it is short or at most twice as long as
+  the batch's first. On the RTX PRO 2000, three short texts that arrived behind a 12,500-token document waited 0.5 to
+  1.2 s (their batch with a second long document ran out of memory); now they finish 11 ms after the first document.
+- The graph settings are chosen by GPU: on an H100, lone texts up to 4,096 tokens replay graphs (18–30% faster from
+  512 tokens on); elsewhere as before. `--graph-max-tokens` and `--graph-buckets` still override them.
+- The server: a listen queue of 256 connections, no host-name lookup at bind, no log line per request, and the process
+  ends on a broken CUDA context so a supervisor starts it again. JPEGs are turned upright by their EXIF orientation.
+
 ## 0.1.2 — 2026-12-01
 
 - The CUDA graphs' forward is compiled once for every length instead of once per bucket: a first start's warm-up

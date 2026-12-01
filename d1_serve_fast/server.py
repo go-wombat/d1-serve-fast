@@ -16,16 +16,19 @@ import argparse
 import base64
 from concurrent.futures import Future, ThreadPoolExecutor
 import gc
+import heapq
+import itertools
 import hashlib
 import io
 import json
 from pathlib import Path
-from queue import Empty, Queue
+import os
 import sys
 import threading
 import time
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
 
 SHARED_INPUT = {"Lfm3Attention": ("q_proj", "k_proj", "v_proj", "gate_proj"), "Lfm3MLP": ("w1", "w3"),
                 "Lfm3VlVisionAttention": ("q_proj", "k_proj", "v_proj"), "Lfm3VlMLP": ("w1", "w3")}
@@ -79,6 +82,16 @@ def warm_picture(width: int, height: int):
     return image
 
 
+# Graph settings measured per GPU (results/gpus.md), by a name in the GPU's: (longest lone text in a graph, buckets).
+# An H100's host CPU makes the engine's pass launch-bound up to 4,096 tokens; elsewhere graphs above 512 tokens lose.
+GRAPH_DEFAULTS = {'H100': (4097, '64,128,256,384,512,640,768,896,1024,1280,1536,1792,2048,2560,3072,3584,4096')}
+GRAPH_DEFAULT = (512, '64,128,256,384,512,640,768,896,1024')
+
+
+def graph_defaults(gpu_name: str) -> tuple[int, str]:
+    return next((v for name, v in GRAPH_DEFAULTS.items() if name in gpu_name), GRAPH_DEFAULT)
+
+
 def choose_quant(requested: str, capability: tuple[int, int], rowwise_ok: bool) -> str:
     """The FP8 scaling this GPU can run: FP8 needs FP8 tensor cores (compute capability 8.9, Ada, or newer), else
     BF16; a scale per row needs torch's rowwise FP8 matmul for this GPU, else a scale per tensor."""
@@ -117,12 +130,11 @@ def main():
     parser.add_argument('--freezing', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--shifted-conv', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--graphs', action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument('--graph-max-tokens', type=int, default=512)
+    parser.add_argument('--graph-max-tokens', type=int, help='longest lone text that replays a graph; by GPU')
     parser.add_argument('--batch-wait-ms', type=float, default=0.0)
     parser.add_argument('--max-batch', type=int, default=4, help='requests answered in one pass, at most')
-    parser.add_argument('--graph-buckets', default='64,128,256,384,512,640,768,896,1024',
-                        help='token lengths of the CUDA graphs; packed requests use any, a lone text those below '
-                             '--graph-max-tokens')
+    parser.add_argument('--graph-buckets', help='token lengths of the CUDA graphs; packed requests use any, a lone '
+                                                 'text those below --graph-max-tokens; by GPU')
     parser.add_argument('--cpu-threads', type=int, default=4, help="PyTorch's CPU threads and picture resize threads")
     parser.add_argument('--warm', action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
@@ -130,7 +142,7 @@ def main():
     import torch
     import torchao
     from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerRow, PerTensor, quantize_
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     torch.set_num_threads(args.cpu_threads)
     global RESIZE_THREADS, RESIZE_BANDS
@@ -149,6 +161,10 @@ def main():
               f"--quant {quant}", flush=True)
         args.quant = quant
     precision = 'BF16' if args.quant == 'none' else 'FP8'
+    gpu_name = torch.cuda.get_device_name()
+    max_tokens, buckets = graph_defaults(gpu_name)
+    args.graph_max_tokens = args.graph_max_tokens or max_tokens
+    args.graph_buckets = args.graph_buckets or buckets
     # Every shape a request can bring is compiled during the warm-up, never during a request (a runtime compile
     # held a batch for 44 s): no size tied to another by an accidental equality (duck sizing tied the batch size
     # to a two-element plan tensor), and room for every warmed graph before dynamo would fall back to eager.
@@ -323,6 +339,8 @@ def main():
         for uri in request.get('images', []):
             raw = base64.b64decode(uri.split(',', 1)[1], validate=True)
             with Image.open(io.BytesIO(raw)) as image:
+                if image.getexif().get(0x0112, 1) != 1:  # a photo taken turned: upright, as it is seen
+                    image = ImageOps.exif_transpose(image)
                 images.append(image.convert('RGB'))
         return request.get('state'), request['questions'], images
 
@@ -392,8 +410,32 @@ def main():
         'native_max_pixels': model.engine.max_pixels, 'checkpoint': 'LiquidAI/d1-2B',
     }
     print(json.dumps({'model': 'd1', 'precision': precision, 'quantization': report}), flush=True)
-    jobs = Queue()
+    # Waiting requests run shortest first, so a short text does not wait behind several long ones; one that has
+    # waited a second runs next whatever its size. A request joins a batch if it is short (texts up to 3,000
+    # characters pack into one graph) or at most twice as long as the batch's first: rows of very different lengths
+    # padded together took longer than one by one, and three short texts padded to a 12,500-token one ran out of
+    # memory on a 16 GB card.
+    waiting, arrived, order = [], threading.Condition(), itertools.count()
     batch_wait = args.batch_wait_ms / 1000
+
+    def size(inputs):
+        state, _, images = inputs
+        return len(state if isinstance(state, str) else json.dumps(state)) + 8000 * len(images)
+
+    def take(timeout=None, longest=None):
+        with arrived:
+            if not arrived.wait_for(lambda: waiting, timeout):
+                return None
+            if longest is None:
+                oldest = min(waiting, key=lambda job: job[1])
+                job = oldest if time.monotonic() - oldest[1] > 1 else waiting[0]
+            elif waiting[0][0] <= longest:
+                job = waiting[0]
+            else:
+                return None
+            waiting.remove(job)
+            heapq.heapify(waiting)
+            return job
 
     def timed_inference(inference, request):
         with torch.inference_mode():
@@ -410,6 +452,11 @@ def main():
             if len(answers) != len(batch):
                 raise RuntimeError('Wrong number of batch answers')
         except Exception as exc:
+            try:
+                torch.cuda.synchronize()
+            except Exception:  # the CUDA context is broken: every later request would fail
+                print('The GPU failed:', type(exc).__name__, '- exiting so the server can be started again', flush=True)
+                os._exit(1)
             if len(batch) == 1:
                 batch[0][2].set_exception(exc.with_traceback(None))
                 return
@@ -428,21 +475,23 @@ def main():
 
     def batch_worker():
         while True:
-            first = jobs.get()
+            first = take()
             batch = [first]
-            deadline = first[0] + batch_wait
+            deadline = first[1] + batch_wait
             while len(batch) < args.max_batch:
-                try:  # what is already queued joins at once; with a wait, what arrives before the deadline
-                    batch.append(jobs.get_nowait() if batch_wait <= 0
-                                 else jobs.get(timeout=max(0, deadline - time.monotonic())))
-                except Empty:
+                # what is already waiting joins at once; with a wait, what arrives before the deadline
+                job = take(max(0.0, deadline - time.monotonic()), longest=max(2 * first[0], 3000))
+                if job is None:
                     break
-            complete_batch(batch)
+                batch.append(job)
+            complete_batch([(arrival, inputs, future) for _, arrival, _, inputs, future in batch])
 
     def submit_d1_request(request):
         inputs = prepare_d1_request(request)
         future = Future()
-        jobs.put((time.monotonic(), inputs, future))
+        with arrived:
+            heapq.heappush(waiting, (size(inputs), time.monotonic(), next(order), inputs, future))
+            arrived.notify()
         return future.result()
 
     threading.Thread(target=batch_worker, name='d1-batch', daemon=True).start()
@@ -451,6 +500,9 @@ def main():
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
         disable_nagle_algorithm = True  # the headers and the body are separate writes
+
+        def log_request(self, code='-', size='-'):  # no line on stderr for every request
+            pass
 
         def respond(self, status, data, batch_size=None):
             payload = json.dumps(data).encode()
@@ -515,7 +567,14 @@ def main():
                 print('Inference error:', type(exc).__name__, flush=True)
                 self.respond(502, {'error': 'Inference failed: ' + type(exc).__name__})
 
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    class Server(ThreadingHTTPServer):
+        request_queue_size = 256  # a burst of clients is not refused (the default is 5)
+
+        def server_bind(self):  # without HTTPServer's host-name lookup, which can stall a start
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    server = Server((args.host, args.port), Handler)
     print(f'Ready: d1 {precision} on {args.host}:{args.port}', flush=True)
     server.serve_forever()
 

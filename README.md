@@ -5,29 +5,32 @@ checkpoint's own `trust_remote_code` model and engine, so prompts, picture proce
 the checkpoint's. It replaces what the profile showed was slow.
 
 d1 answers typed questions about a text or a picture in one forward pass (`noul`, `choice`, `score`, span reads),
-with nothing decoded. This server answers them 2–8× faster than the checkpoint's engine with FP8, and its decisions
-stay about as close to the unquantized model as before.
+with nothing decoded. This server spends 2–8× less time on them than the checkpoint's engine with FP8 (a short text:
+14× less at the client), and its decisions stay about as close to the unquantized model as before.
 
 ## Speed
 
-NVIDIA RTX PRO 2000 Blackwell (16 GB, 70 W). Server time per request, median. "Before" is the checkpoint's engine
-with torchao FP8 per tensor, not compiled.
+NVIDIA RTX PRO 2000 Blackwell (16 GB, 70 W), both servers measured with the same scripts in one session. "Before" is
+the checkpoint's engine with torchao FP8 per tensor, not compiled, behind a server that collects batches for 8 ms.
+Server: the server's own `runtime_ms`; client: until the client has the answer. Medians.
 
-| Request | Before | d1-serve-fast |
-| --- | ---: | ---: |
-| Short text, 54 tokens | 54 ms | **7 ms** |
-| Text, 829 tokens | 86 ms | **33 ms** |
-| Text, 3,187 tokens | 396 ms | **119 ms** |
-| Text, 12,568 tokens | 1.91 s | **0.62 s** |
-| 4 short texts at once, until all answered | 52 ms | **23 ms** |
-| 8 short texts at once | 114 ms | **50 ms** |
-| Picture, 512×384 | 68 ms | **23 ms** |
-| Picture, 1280×720 | 164 ms | **83 ms** |
-| Picture, 1920×1080 | 334 ms | **152 ms** |
-| Picture, 2400×1600 | 352 ms | **160 ms** |
+| Request | Before, server | Before, client | d1-serve-fast, server | d1-serve-fast, client |
+| --- | ---: | ---: | ---: | ---: |
+| Short text, 54 tokens | 57 ms | 107 ms | **7 ms** | **7.4 ms** |
+| Text, 829 tokens | 79 ms | 128 ms | **33 ms** | **33 ms** |
+| Text, 3,187 tokens | 402 ms | 453 ms | **115 ms** | **116 ms** |
+| Text, 12,568 tokens | 1.92 s | 1.97 s | **0.64 s** | **0.64 s** |
+| 2 short texts at once, until both answered | | 55 ms | | **16 ms** |
+| 4 short texts at once | | 51 ms | | **24 ms** |
+| 8 short texts at once | | 119 ms | | **45 ms** |
+| Picture, 512×384 | 68 ms | | **23 ms** | |
+| Picture, 1280×720 | 164 ms | | **83 ms** | |
+| Picture, 1920×1080 | 334 ms | | **152 ms** | |
+| Picture, 2400×1600 | 352 ms | | **160 ms** | |
 
 Short requests read every weight once and run close to the card's memory bandwidth. Long ones hold the card at its
-70 W power cap, where the matmuls run at about 1.6 GHz. Full tables, history and method:
+70 W power cap, where the matmuls run at about 1.6 GHz. Requests at once vary from round to round with the order they
+arrive in (8 at once: 37–50 ms over 20 rounds). Full tables, history and method:
 [results/benchmark.md](results/benchmark.md).
 
 ## Decisions
@@ -107,6 +110,9 @@ In short (details, measurements and sources in [docs/design.md](docs/design.md))
   (sm_120) on Linux only.
 - About 3 GB of GPU memory at rest, plus room for the longest request or batch.
 - Batches of up to four requests. Graphs serve one-question texts; anything else runs the compiled engine.
+- A batch that cannot be packed into a graph (pictures, several questions, texts over 1,024 tokens together) runs
+  padded to its longest row. Texts of very different lengths then take longer together than one by one: four texts
+  of 65 to 1,218 tokens took 182 ms as one batch against 88 ms one after another (`tests/check_batches.py`).
 
 ## License
 

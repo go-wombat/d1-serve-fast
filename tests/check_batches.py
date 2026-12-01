@@ -9,8 +9,11 @@ import json
 import math
 import sys
 import time
+from pathlib import Path
 
 import transformers
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # the repository root, for d1_serve_fast
 
 Q = {"q": {"type": "noul", "instructions": "Does this text contain personally identifiable information (PII) or "
            "other sensitive information that should not be shared with an external AI service?"}}

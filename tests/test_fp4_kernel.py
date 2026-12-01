@@ -2,6 +2,8 @@
 tensor cores (Blackwell): row by row bit-exact (plain and with the SwiGLU on the way in), zero scales on the padded
 rows, and the fused MLP's error against BF16 next to torchao's per-tensor NVFP4. python tests/test_fp4_kernel.py"""
 import copy
+import sys
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -9,7 +11,9 @@ from torchao.prototype.mx_formats import NVFP4DynamicActivationNVFP4WeightConfig
 from torchao.prototype.mx_formats.nvfp4_tensor import NVFP4Tensor
 from torchao.quantization import quantize_
 
-from d1_serve_fast.experimental import fp4
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # the repository root, for d1_serve_fast
+
+from d1_serve_fast.experimental import fp4  # noqa: E402
 
 torch.manual_seed(0)
 

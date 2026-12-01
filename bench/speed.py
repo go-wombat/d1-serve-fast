@@ -3,8 +3,10 @@
     python bench/speed.py --url http://127.0.0.1:8080 --out runs/mine.speed.json
 
 Lengths: 5 to 12,000 words of work vocabulary (54 to 12,568 tokens with the prompt). Each length's median of the
-server's own runtime and of the client's wall time. Bursts: 2, 4 and 8 short requests at once, the median time
-until all are answered, and for 4 at once each request's batch size, server runtime and wall time.
+server's own runtime and of the client's wall time. Bursts: 2, 4 and 8 texts of 40 words at once, `--rounds` rounds
+on fresh connections, the time until all are answered: median and the 10th-90th percentile range. Bursts vary from
+round to round with the order the requests arrive in (which of them run alone, which batch together), so use 20
+rounds or more. For 4 at once, the first rounds' batch sizes, server runtimes and wall times.
 """
 import argparse
 import http.client
@@ -34,6 +36,7 @@ def body(n, seed):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8080")
+    ap.add_argument("--rounds", type=int, default=20)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     url = urlparse(args.url)
@@ -55,7 +58,6 @@ def main():
     result = {"speed": {}, "burst": {}, "burst4": []}
     conn = connect()
     for n, reps in LENGTHS:
-        post(conn, body(n, n * 100))
         rows = [post(conn, body(n, n * 100 + k)) for k in range(reps)]
         result["speed"][n] = {"tokens": rows[0][0]["usage"]["input_tokens"],
                               "runtime_ms": statistics.median(d["runtime_ms"] for d, _, _ in rows),
@@ -63,12 +65,12 @@ def main():
         print(n, "words", result["speed"][n], flush=True)
     for n in (2, 4, 8):
         totals = []
-        for k in range(7):
+        for _ in range(args.rounds):
             conns = [connect() for _ in range(n)]
             out, barrier = [None] * n, threading.Barrier(n)
 
             def go(i):
-                payload = body(40, 7000 + 10 * k + i)
+                payload = body(40, 7000 + i)
                 barrier.wait()
                 data, size, wall = post(conns[i], payload)
                 out[i] = (size, data["runtime_ms"], round(wall, 1))
@@ -77,13 +79,15 @@ def main():
             t = time.perf_counter()
             [th.start() for th in threads]
             [th.join() for th in threads]
-            if k >= 2:  # the first rounds warm the connections
-                totals.append((time.perf_counter() - t) * 1000)
-                if n == 4:
-                    result["burst4"].append(sorted(out, key=lambda o: o[2]))
+            totals.append((time.perf_counter() - t) * 1000)
+            if n == 4 and len(result["burst4"]) < 5:
+                result["burst4"].append(sorted(out, key=lambda o: o[2]))
             [c.close() for c in conns]
-        result["burst"][n] = round(statistics.median(totals), 1)
-        print(f"{n} at once: {result['burst'][n]} ms", flush=True)
+        totals.sort()
+        result["burst"][n] = {"median_ms": round(statistics.median(totals), 1),
+                              "p10_ms": round(totals[len(totals) // 10], 1),
+                              "p90_ms": round(totals[len(totals) * 9 // 10 - 1], 1)}
+        print(f"{n} at once: {result['burst'][n]}", flush=True)
     for row in result["burst4"]:
         print("  4 at once, (batch size, server ms, wall ms):", row)
     json.dump(result, open(args.out, "w"), indent=1)

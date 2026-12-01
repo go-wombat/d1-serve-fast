@@ -5,7 +5,7 @@ picture processing; rows: the batch tensors; vision; language model; readouts). 
 gives the client's wall time, the server's runtime, the GPU's kernel time (and so how long the GPU sits idle), the
 kernel time by kind, and each stage's CPU time. The server's port must be free.
 
-    python bench/profile.py OUT.txt --pictures data/pictures -- --checkpoint models/d1-2B --port 8090 --fast-pictures
+    python bench/profile_requests.py OUT.txt --pictures data/pictures -- --checkpoint models/d1-2B --port 8090 --fast-pictures
 """
 import base64
 import collections
@@ -15,6 +15,9 @@ import json
 import sys
 import threading
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # the repository root, for d1_serve_fast
 
 OUT = sys.argv[1]
 PICTURES = sys.argv[sys.argv.index('--pictures') + 1] if '--pictures' in sys.argv[:sys.argv.index('--')] else "data/pictures"

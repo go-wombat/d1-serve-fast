@@ -14,7 +14,7 @@ running server.
 | `compare.py REFERENCE NAME=RUN...` | changes and flips against a reference run; `--speed` for picture times |
 | `speed.py --url --out` | server time by text length, and bursts of 2, 4 and 8 requests |
 | `stress.py URL ROUNDS PICTURE_DIR` | random mixes of pictures and texts at once; flags slow or failed rounds |
-| `profile.py OUT -- server args` | where each kind of request spends its time, in-process |
+| `profile_requests.py OUT [--pictures DIR] -- server args` | where each kind of request spends its time, in-process |
 | `kernels.py` | attention backends, FP8 matmuls and the power cap, without the model |
 
 All data is synthetic; names, numbers and addresses are made up. The generators are seeded, so they write the same

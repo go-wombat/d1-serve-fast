@@ -6,7 +6,7 @@ RTX PRO 2000 Blackwell (sm_120, 16 GB, 288 GB/s, 70 W) with PyTorch 2.14, torcha
 
 ## Where the time goes
 
-`bench/profile.py` serves each kind of request in-process and splits its time between the GPU's kernels and the
+`bench/profile_requests.py` serves each kind of request in-process and splits its time between the GPU's kernels and the
 engine's stages. On the served configuration:
 
 | Request | Server | Matmuls | Attention | Element-wise | GPU idle | Picture prep |
@@ -60,9 +60,13 @@ nano-vllm-prefillonly [2]. Each request, and the padding, is its own segment:
 - the short convolution never reads across a segment's start (its shifted-sum terms are masked);
 - rotary positions restart at each segment.
 
-Four short texts at once take 15 ms instead of four times 7. A lone text above 511 tokens runs the engine's
+Four short texts at once take 10–15 ms instead of four times 7. A lone text above 511 tokens runs the engine's
 compiled pass instead: its padding to a bucket cost more than the launches a graph saves (1,609 tokens: 78 ms in a
 graph, 64 ms without).
+
+Requests that cannot be packed (pictures, several questions, more than 1,024 tokens together) still run as one
+padded batch of the engine. With very different lengths that is slower than running them one by one (four texts of
+65 to 1,218 tokens: 182 against 88 ms), so splitting such batches is an open improvement.
 
 ### Only what the answer reads
 
@@ -74,8 +78,8 @@ follow:
 - **The last two layers for the last tokens.** When the answer is the row's last token (a long text, a picture),
   the last layer, a convolution with a window of 7, runs on the last 8 tokens. The full-attention layer before it
   still projects every token's keys and values, but attends, gates, projects and runs its MLP for those 8 queries
-  only. This is 8% of the linear layers' work and a sixth of the attention: 12,568 tokens went from 688 to 618 ms,
-  pictures 4% faster.
+  only. This is 8% of the linear layers' work and a sixth of the attention: in back-to-back runs 12,568 tokens went
+  from 689 to 629 ms and 3,187 from 127 to 116, pictures 4% faster.
 
 ### Pictures
 
@@ -110,7 +114,7 @@ probability of 0 still multiplies it. Activation scales now have a lower bound o
 | FP8 vision encoder | pictures 15% faster | Twice the probability change on pictures. |
 | cuDNN attention (SDPA) | 24.5 vs 24.3 ms at 13k tokens | No faster than FlashAttention 2 on sm_120; slower for the vision encoder. |
 | CUDA graphs for lone texts above 511 tokens | 829 tokens 38 vs 34 ms | The padding to a bucket costs more than the launches saved. |
-| Triton FP8 matmuls autotuned by inductor | — | No valid template for rowwise FP8 on sm_120 in this stack; torch's CUTLASS kernel already runs at 105–123 TFLOPS. |
+| Triton FP8 matmuls autotuned by inductor (`max-autotune`, Triton backend only) | — | Inductor offered no choice for the rowwise FP8 matmul here (`NoValidChoicesError`); not pursued, since torch's CUTLASS kernel already runs at 88–123 TFLOPS. |
 
 NVFP4 and FP8 attention stay in `d1_serve_fast/experimental` behind their flags.
 

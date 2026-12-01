@@ -7,40 +7,57 @@
 - **Software:** Python 3.12, PyTorch 2.14.0 (CUDA 13.0), torchvision 0.29.0, torchao 0.17.0, Triton 3.8.0,
   Transformers 5.22.1.
 - **Checkpoint:** [LiquidAI/d1-2B](https://huggingface.co/LiquidAI/d1-2B).
-- **"Original":** the checkpoint's engine with torchao FP8 W8A8 per tensor, not compiled, behind the same HTTP API.
+- **"Original":** the checkpoint's engine with torchao FP8 W8A8 per tensor, not compiled, behind a server with the
+  same API that collects batches of up to 4 for 8 ms and writes each response's headers and body without
+  TCP_NODELAY.
 
-Times are the server's `runtime_ms`, the median of each set's repetitions after warm calls (`bench/speed.py`;
-pictures: `bench/score.py --pictures`, then `bench/compare.py --speed`). The raw runs are in [runs/](runs).
+Text and burst times: `bench/speed.py`, both servers one after the other in one session on 2026-12-01
+(`runs/original.speed.json`, `runs/d1-serve-fast.speed.json`). Server: the server's own `runtime_ms`; client: until
+the client has read the answer. Pictures: `bench/score.py --pictures`, then `bench/compare.py --speed`. Long requests
+vary by about 3% from run to run, with the card's temperature and power.
 
 ## Text, by length
 
-| Tokens | Original | Compiled, FP8 per row | + fused, graphs, no batch wait | NVFP4 MLP (left off) | **0.1.0** |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 54 | 53.5 | 10 | 7 | 6 | **7** |
-| 87 | 58 | 11 | 7 | 6 | **7** |
-| 202 | 59 | 15 | 10.5 | 8 | **11** |
-| 411 | 55 | 25 | 19 | 14 | **19** |
-| 829 | 85.5 | 40 | 35 | 29 | **33** |
-| 1,609 | 164 | 74 | 63 | 52 | **60** |
-| 3,187 | 396 | 141 | 126 | 108 | **119** |
-| 6,309 | 906 | 307 | 271 | 293 | **257** |
-| 12,568 | 1,908.5 | 701.5 | 688.5 | 564.5 | **618** |
+| Tokens | Original, server | Original, client | **0.1.0, server** | **0.1.0, client** |
+| ---: | ---: | ---: | ---: | ---: |
+| 54 | 57 | 107.4 | **7** | **7.4** |
+| 87 | 58.5 | 108.8 | **7** | **7.6** |
+| 202 | 58 | 108.7 | **10** | **10.6** |
+| 411 | 59 | 109.5 | **19** | **19.2** |
+| 829 | 79 | 128.2 | **32.5** | **33.1** |
+| 1,609 | 165 | 215.3 | **59** | **60.0** |
+| 3,187 | 402 | 453.0 | **115** | **115.7** |
+| 6,309 | 907 | 958.0 | **251** | **252.0** |
+| 12,568 | 1,916 | 1,965.8 | **636.5** | **637.2** |
 
-ms. Runs: `original.speed.json`, `phase2.speed.json` (third column), `nvfp4-mlp.speed.json`,
-`d1-serve-fast.speed.json`.
+ms, medians. The original's client waits about 50 ms longer than its server works: the 8 ms window, then the
+response's two writes held back by Nagle's algorithm until the client's delayed ACK.
 
 ## Requests at once
 
-Short texts (40 words), the median time until all are answered.
+Texts of 40 words sent at once, 20 rounds on fresh connections; the time until all are answered, median and the
+10th–90th percentile range.
 
-| At once | Original | Compiled | + graphs | **0.1.0** |
-| ---: | ---: | ---: | ---: | ---: |
-| 2 | 58.1 | 25.0 | 16.3 | **12.3** |
-| 4 | 52.5 | 32.3 | 25.0 | **22.8** |
-| 8 | 113.8 | 60.4 | 55.2 | **49.5** |
+| At once | Original | **0.1.0** |
+| ---: | ---: | ---: |
+| 2 | 54.9 (54.0–55.8) | **16.0** (11.5–16.5) |
+| 4 | 51.2 (50.5–54.3) | **24.1** (17.2–24.4) |
+| 8 | 118.7 (109.7–122.5) | **45.2** (37.2–49.6) |
 
-A lone request starts at once, so of four sent together the first usually runs alone (7 ms) and the other three
-as one packed graph (10 ms); four packed together take 15 ms.
+0.1.0 starts a request that arrives alone at once, so a burst's time depends on which requests the first batch
+catches: of four, typically one runs alone (7 ms) and three as one packed graph (15 ms), or two and two.
+
+## History
+
+Single runs of the same lengths while the server was built (`runs/history/`, server time, ms; bursts there are 5
+rounds).
+
+| Tokens | Original | Compiled, FP8 per tensor | FP8 per row, fused, CUDA graphs | NVFP4 MLP (left off) | 0.1.0 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 54 | 53.5 | 10 | 7 | 6 | 7 |
+| 829 | 85.5 | 40 | 35 | 29 | 33 |
+| 3,187 | 396 | 141 | 126 | 108 | 119 |
+| 12,568 | 1,908.5 | 701.5 | 688.5 | 564.5 | 618 |
 
 ## Pictures
 

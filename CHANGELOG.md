@@ -7,7 +7,8 @@
   copy, no BF16 picture check before fusing unless the model goes FP8. A thermal 640×512 frame's box: 399 → 295 ms.
 - `--quant int8`: W8A8 on INT8 tensor cores for GPUs without FP8 (Ampere); on the Orin 230 ms a frame, half the
   language model's memory, the same boxes within 0.022 of the picture.
-- torchao is needed only for FP8 and NVFP4.
+- torchao is needed only for FP8 and NVFP4. `--vision-int8` (an experiment, off): the picture tower INT8 too, 4%
+  more on the Orin.
 - `bench/gen_boxes.py` (box pictures with the truth), `bench/score.py --boxes`, `bench/compare_boxes.py`.
 
 ## 0.1.7 — 2026-12-02

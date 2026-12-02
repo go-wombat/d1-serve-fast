@@ -261,7 +261,9 @@ Where a 640×512 frame's 306 ms go (BF16): matmuls 226 ms, at about 9.8 TFLOPS, 
 element-wise 25, attention 10; the GPU waits on the CPU 35 ms (600 kernels). So the rest is the precision: Ampere's
 INT8 tensor cores run these shapes 1.6–2.8× faster than BF16 (the MLP's gate/up only as two matmuls of 7,680), and
 `--quant int8` takes the language model's linears to W8A8 (weights INT8 with a scale per output channel, inputs with a
-scale per row, `torch._int_mm`), half the memory too. The picture tower stays BF16.
+scale per row, `torch._int_mm`), half the memory too. The picture tower stays BF16. With INT8 a frame's 236 ms go to
+the INT8 matmuls 103 ms (about 11.6 TOPS), the picture tower's and projector's BF16 matmuls 53, element-wise (the
+activations' quantization in it) 34, the GPU waiting 26: a CUDA graph of the picture path is what is left, some 10%.
 
 Boxes, on 52 synthetic thermal crops with the true box and 90 frames of sample videos: BF16 moves an edge by 0.003 of
 the picture at most, finds the same (28 of 39 with IoU ≥ 0.5, all 13 empty ones empty), and agrees on the frames but 2
@@ -299,6 +301,7 @@ SM count, memory and compute capability, and unmeasured cards on the defaults [1
 | Block-scaled FP8 (MXFP8 with every block scale 1, the same products), which Basalt found at full rate on an RTX 5090 where plain FP8 with FP32 accumulation runs at half | RTX PRO 2000: 5–13% slower than the FP8 matmul the server runs (sustained 96 against 100 TFLOPS) | Plain FP8 is not half-rate on this card, which is bound by its 70 W; a kernel of our own would gain nothing here. Untested on a GeForce RTX 5090. |
 | The MLP's gate and up projections as two matmuls (N 7,680 each) instead of halves, on the RTX PRO 2000 | 12,568 tokens 641 → 603 ms; short texts 7 → 8 ms | Each runs at 104 TFLOPS at any length alone, but in the model the gain was half the halves' and short texts got slower. |
 | Attention kernels for sm_120 published lately: a FlashAttention 4 fork, cuDNN's ahead-of-time kernel, b12x, BlackFlash | not measured | On the RTX PRO 2000 FlashAttention 2 does 57 TFLOPS, where a BF16 matmul sustains 40 at the card's 70 W; the FlashAttention 4 fork reports itself 4–10% slower than FlashAttention 2. |
+| The picture tower's linears INT8 too, on the Jetson Orin Nano (`--vision-int8`, an experiment) | 640×512 frame 230 → 221 ms | 4%: the tower's matmuls are a small part of a frame; the boxes move a little more (IoU with the engine's 0.965 against 0.974). |
 | Triton FP8 matmuls autotuned by inductor (`max-autotune`, Triton backend only) | — | Inductor offered no choice for the rowwise FP8 matmul here (`NoValidChoicesError`); not pursued, since torch's CUTLASS kernel already runs at 88–123 TFLOPS. |
 
 NVFP4 and FP8 attention stay in `d1_serve_fast/experimental` behind their flags.

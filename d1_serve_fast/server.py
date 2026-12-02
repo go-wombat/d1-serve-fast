@@ -206,6 +206,7 @@ def main():
     parser.add_argument('--fp4', choices=['none', 'mlp', 'all'], default='none')  # NVFP4 W4A4 for these linears
     parser.add_argument('--fp8-attention', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--vision-fp8', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--vision-int8', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--fast-pictures', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--fuse', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--compile', choices=['none', 'default', 'autotune'], default='default')
@@ -348,6 +349,13 @@ def main():
             if fused_mlps != backbone.config.num_hidden_layers:
                 raise RuntimeError(f'NVFP4 MLP path on {fused_mlps} layers')
     vision_linears = 0
+    if args.vision_int8:  # experiment: the vision tower's linears (not its patchifier) fused and W8A8 INT8, as --quant int8
+        tower = model.model.vision_tower
+        fuse_linears(torch, tower)
+        names = [n for n, m in tower.named_modules() if isinstance(m, torch.nn.Linear) and n != 'patchifier'
+                 and m.in_features % 16 == 0 and m.out_features % 16 == 0]
+        int8_linears(torch, tower, names)
+        vision_linears = len(names)
     if args.vision_fp8:  # the vision tower's linears (not its patchifier) fused and FP8 per row, as the language's
         tower = model.model.vision_tower
         fuse_linears(torch, tower)

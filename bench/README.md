@@ -33,8 +33,8 @@ from:
 1. **stock**: the checkpoint's own engine as it ships, through this server's HTTP layer: `--quant none --compile none
    --no-graphs --no-fuse --no-shifted-conv --no-warm` (BF16, eager). It is the speed baseline and the reference for
    the decisions, on the same GPU, so a GPU's numerics never enter a comparison.
-2. **release**: this server with its defaults, from an empty compile cache; the time until `/health` answers is the
-   warm-up of a first start.
+2. **release**: this server with its defaults, from an empty compile cache; the time until `/health` answers
+   (`ready-s`) and until it says `ok` (`warmup-s`) are a first start's.
 3. On every run but stock: `sweep.py`; then on every run `speed.py` (bursts: 10 rounds), `score.py` on the five sets
    (texts, borderline, borderline four at once, long, pictures); then `stress.py` (30 rounds) and the compiles after
    the warm-up in the server's log (`TORCH_LOGS=recompiles`).

@@ -53,8 +53,9 @@ def section(gpu):
     out = [f"## {row[0]}", "",
            f"Compute capability {row[1]}, {row[2]}, power limit {row[3]}; {text(gpu, 'host.txt').splitlines()[0]}. "
            f"Precision: {load(gpu, 'release', 'health')['precision']}. Pictures set `{text(gpu, 'pictures.sha256') or 'not recorded'}`."]
-    warm = [f"{run} {text(gpu, run + '.warmup-s.txt')} s" for run in ["release"] + runs_of(gpu)
-            if text(gpu, run + ".warmup-s.txt")]
+    warm = [f"{run} {text(gpu, run + '.warmup-s.txt')} s" + (f" (answering after {text(gpu, run + '.ready-s.txt')} s)"
+                                                           if text(gpu, run + ".ready-s.txt") else "")
+            for run in ["release"] + runs_of(gpu) if text(gpu, run + ".warmup-s.txt")]
     compiles = [f"{run} {text(gpu, run + '.recompiles.txt')}" for run in ["release"] + runs_of(gpu)
                 if text(gpu, run + ".recompiles.txt")]
     out += ["", f"Warm-up from an empty compile cache: {', '.join(warm) or 'not measured'}. "

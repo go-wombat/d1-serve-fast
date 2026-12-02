@@ -49,6 +49,12 @@ alone at three sizes, beside a text, several in one batch, of one size and of se
 size is tied to another by an accidental equality. In a mixed picture and text stress test, no request compiled
 after the warm-up; before, the first picture after a start waited 21 s and some picture batches 16–36 s.
 
+The server answers once the CUDA graphs below are captured and a startup check has run, so short texts, most
+requests, run at full speed from the first. The other shapes compile in the background: the batch worker runs the
+warm-up a step at a time while no request waits, and `/health` says `warming` until the last step. A request of a
+shape not compiled yet compiles it, which its step then finds done; no request waits longer than it would have for
+the whole warm-up before. Strata does the same with its warm-up [10].
+
 ### CUDA graphs, alone and packed
 
 A one-question text replays a CUDA graph for its length bucket (64 to 512 tokens). Up to four such requests that
@@ -88,6 +94,26 @@ follow:
   still projects every token's keys and values, but attends, gates, projects and runs its MLP for those 8 queries
   only. This is 8% of the linear layers' work and a sixth of the attention: in back-to-back runs 12,568 tokens went
   from 689 to 629 ms and 3,187 from 127 to 116, pictures 4% faster.
+
+### A long input's MLP in halves
+
+On the RTX PRO 2000, torch's rowwise FP8 matmul for the MLP's gate and up projections (K 2,048, N 15,360) runs at
+about 105 TFLOPS up to some 11,000 rows and at 63–68 from 12,000. Torch picks the CUTLASS configuration from M and
+N, and from M 4,096 and N 4,096 takes one with a cluster of 2 and a swizzle of 8; for this shape it falls off at
+that size. The other matmuls stay at 100–111 TFLOPS at any length. Inside d1's MLP, 22 layers, by rows
+(`bench/kernels.py` shapes, the SwiGLU and its FP8 quantization between the two matmuls):
+
+| Rows | 8,192 | 11,264 | 12,288 | 13,047 | 16,384 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gate/up TFLOPS | 106 | 100 | 78 | 67 | 62 |
+
+So an MLP input of more than 8,192 rows (all the batch's tokens) runs in two halves, each at 105 TFLOPS:
+12,568 tokens 641 → 565 ms, shorter requests as before. Under torch.compile the row count is a guard, so the warm-up
+sends a long text alone, in batches and beside a picture; that is four more compiles, 652 → 1,304 s from an empty
+cache, which the background warm-up keeps off the start. The answers move in the last bits at every length (another
+compile), the decisions as before: 27 flips on the borderline set against BF16, as 0.1.3.
+[results/gpus/rtx-pro-2000-blackwell](../results/gpus/rtx-pro-2000-blackwell), runs `mlp-halves` and
+`gate-up-apart`. The other GPUs are not measured for it and keep the MLP whole ([Settings by GPU](#settings-by-gpu)).
 
 ### Pictures
 
@@ -135,7 +161,7 @@ checkpoint's own engine on each: [results/gpus.md](../results/gpus.md). What dif
     1,023 tokens, and 2–7% slower above;
   - on the H100 they win at every length up to 4,096 (`--graph-max-tokens 4097` and buckets up to 4096): 30% from
     512 to 1,023 tokens, 18% above (517 tokens 7 → 5 ms, 1,015 tokens 9.5 → 7, 2,035 tokens 14 → 11). The server
-    sets these on an H100 by default (`GRAPH_DEFAULTS`).
+    sets these on an H100 by default ([Settings by GPU](#settings-by-gpu)).
 
   Choosing this at startup from timings was tried and is not reliable yet: on the RTX 4090 it took graphs for
   1,100–2,500 tokens, where the sweep then measured them slower.
@@ -173,6 +199,24 @@ SGLang turns its prefill CUDA graphs off for LFM3 ("some layers do not apply Sta
 its kernels from Python: 33 ms for 54 tokens in its own one-batch benchmark, without the HTTP server. On long texts
 the matmuls dominate both. Pictures and several questions in one request it does not serve for d1.
 
+## Settings by GPU
+
+What differs from GPU to GPU is one table in the server, `GPU_DEFAULTS`, with a row for each GPU it was measured
+on, matched by the GPU's exact name. Any other GPU takes the defaults, and a flag overrides any value. Nothing in it
+changes an answer beyond the last bits.
+
+| GPU | Lone texts in a graph up to | Graph buckets up to | MLP in halves above | Measured |
+| --- | ---: | ---: | ---: | --- |
+| RTX PRO 2000 Blackwell | 512 tokens | 1,024 | 8,192 rows | [results](../results/gpus/rtx-pro-2000-blackwell) |
+| RTX 4090 | 512 tokens | 1,024 | never | [results](../results/gpus/rtx-4090) |
+| A40 | 512 tokens | 1,024 | never | [results](../results/gpus/a40) |
+| H100 80GB HBM3 | 4,096 tokens | 4,096 | never | [results](../results/gpus/h100-80gb-hbm3) |
+| Any other | 512 tokens | 1,024 | never | |
+
+The flags: `--graph-max-tokens`, `--graph-buckets`, `--mlp-halves-above`. `/health` names the row
+(`gpu_defaults`). Strata keeps its settings by GPU the same way: rows measured on a card, matched by its name,
+SM count, memory and compute capability, and unmeasured cards on the defaults [10].
+
 ## Tested and left off
 
 | Change | Speed | Why it is off |
@@ -184,6 +228,8 @@ the matmuls dominate both. Pictures and several questions in one request it does
 | CUDA graphs for lone texts above 511 tokens | 829 tokens 38 vs 34 ms | The padding to a bucket costs more than the launches saved. |
 | Programmatic dependent launch in inductor's kernels (`TORCHINDUCTOR_ENABLE_PDL`), as Strata, Basalt and Maya use it | RTX PRO 2000: the same speed, bursts of 2–4 slower (12.5 → 16.1 ms) | No gain on sm_120, and the answers were not the same bits (another compile); not measured on an H100. |
 | Block-scaled FP8 (MXFP8 with every block scale 1, the same products), which Basalt found at full rate on an RTX 5090 where plain FP8 with FP32 accumulation runs at half | RTX PRO 2000: 5–13% slower than the FP8 matmul the server runs (sustained 96 against 100 TFLOPS) | Plain FP8 is not half-rate on this card, which is bound by its 70 W; a kernel of our own would gain nothing here. Untested on a GeForce RTX 5090. |
+| The MLP's gate and up projections as two matmuls (N 7,680 each) instead of halves, on the RTX PRO 2000 | 12,568 tokens 641 → 603 ms; short texts 7 → 8 ms | Each runs at 104 TFLOPS at any length alone, but in the model the gain was half the halves' and short texts got slower. |
+| Attention kernels for sm_120 published lately: a FlashAttention 4 fork, cuDNN's ahead-of-time kernel, b12x, BlackFlash | not measured | On the RTX PRO 2000 FlashAttention 2 does 57 TFLOPS, where a BF16 matmul sustains 40 at the card's 70 W; the FlashAttention 4 fork reports itself 4–10% slower than FlashAttention 2. |
 | Triton FP8 matmuls autotuned by inductor (`max-autotune`, Triton backend only) | — | Inductor offered no choice for the rowwise FP8 matmul here (`NoValidChoicesError`); not pursued, since torch's CUTLASS kernel already runs at 88–123 TFLOPS. |
 
 NVFP4 and FP8 attention stay in `d1_serve_fast/experimental` behind their flags.
@@ -214,3 +260,5 @@ against 0.07), with no flip.
 7. Zhang et al., *SageAttention3: Microscaling FP4 Attention for Inference*. https://arxiv.org/abs/2505.11594
 8. FlashAttention on the RTX 5090 (sm_120). https://gau-nernst.github.io/fa-5090
 9. d1-fast-cuda, a CUDA engine for d1 with the same goal. https://github.com/Shannon-toppo/d1-fast-cuda
+10. Strata, an inference engine: its warm-up on a thread (commit f3be9743) and its table of measured cards
+    (commit 6a121e1e). https://github.com/Niko1221/Strata

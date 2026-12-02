@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.4 — 2026-12-02
+
+- On the RTX PRO 2000, an MLP input of more than 8,192 tokens runs in two halves: torch's FP8 matmul for the gate
+  and up projections drops from 105 to 63–68 TFLOPS from some 12,000 rows. 12,568 tokens 641 → 565 ms; shorter
+  requests as before, decisions as before.
+- The warm-up: the server answers once the CUDA graphs for short texts are captured; the other request shapes compile
+  in the background, between requests. `/health` says `warming` until they are done, then `ok`.
+- The settings by GPU are one table (`GPU_DEFAULTS`) with a row for each GPU measured, matched by its exact name; any
+  other GPU takes the defaults (an H100 other than the 80 GB HBM3 no longer takes its graph settings). New flag
+  `--mlp-halves-above`; `/health` names the row.
+- `bench/run_gpu.sh` records the time until the server answers and until it is warmed up.
+
 ## 0.1.3 — 2026-12-01
 
 - Waiting requests run shortest first, and a request joins a batch only if it is short or at most twice as long as

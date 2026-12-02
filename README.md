@@ -21,7 +21,7 @@ How many times faster than the checkpoint's own engine on the same card:
 | --- | :---: | :---: | :---: | :---: |
 | Short text | **7.3×**<br><sub>22 → 3 ms</sub> | **4.7×**<br><sub>14 → 3 ms</sub> | **3.9×**<br><sub>35 → 9 ms</sub> | **8.1×**<br><sub>57 → 7 ms</sub> |
 | Text, 3,000 words | **2.2×**<br><sub>44 → 20 ms</sub> | **2.0×**<br><sub>92 → 45 ms</sub> | **1.6×**<br><sub>177 → 108 ms</sub> | **3.5×**<br><sub>402 → 115 ms</sub> |
-| Text, 12,000 words | **2.2×**<br><sub>178 → 80 ms</sub> | **2.2×**<br><sub>470 → 210 ms</sub> | **1.6×**<br><sub>722 → 450 ms</sub> | **3.0×**<br><sub>1,916 → 637 ms</sub> |
+| Text, 12,000 words | **2.2×**<br><sub>178 → 80 ms</sub> | **2.2×**<br><sub>470 → 210 ms</sub> | **1.6×**<br><sub>722 → 450 ms</sub> | **3.4×**<br><sub>1,916 → 565 ms</sub> |
 | Picture, 1920×1080 | **2.4×**<br><sub>106 → 44 ms</sub> | **2.2×**<br><sub>134 → 62 ms</sub> | **1.6×**<br><sub>236 → 152 ms</sub> | **2.2×**<br><sub>334 → 152 ms</sub> |
 
 On the RTX PRO 2000 against the engine with FP8, as in the chart. All runs: [results/gpus.md](results/gpus.md).
@@ -56,8 +56,10 @@ hf download LiquidAI/d1-2B --local-dir models/d1-2B
 docker compose -f docker/compose.yaml up -d --build
 ```
 
-The first start compiles every request shape the server takes, about 11 minutes; with the compile cache in the
-`d1-cache` volume a restart takes a few. Until then `/health` does not answer.
+The server answers once the CUDA graphs for short texts are captured; the other request shapes then compile in the
+background, between requests, and `/health` says `warming` until they are done (`ok`). From an empty compile cache
+that takes about 20 minutes on the RTX PRO 2000; with the cache in the `d1-cache` volume a restart takes a few. A
+request of a shape not compiled yet waits for its compile.
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -d '{
@@ -84,10 +86,11 @@ options. A request too large for the GPU's memory gets `503`.
 | Flag | Default | |
 | --- | --- | --- |
 | `--fast-pictures` | off | Picture downscaling on four threads, the processor's resize and normalization on the GPU |
-| `--graph-max-tokens` | by GPU | Longest lone text that replays a CUDA graph: 4097 on an H100, 512 elsewhere |
+| `--graph-max-tokens` | [by GPU](docs/design.md#settings-by-gpu) | Longest lone text that replays a CUDA graph |
 | `--batch-wait-ms` | 0 | Time to collect a batch when a request arrives alone |
 | `--max-batch` | 4 | Requests answered in one pass, and packed into one CUDA graph |
-| `--graph-buckets` | by GPU | Token lengths of the CUDA graphs: `64,128,…,4096` on an H100, `64,128,…,1024` elsewhere |
+| `--graph-buckets` | [by GPU](docs/design.md#settings-by-gpu) | Token lengths of the CUDA graphs |
+| `--fuse-mlp` | [by GPU](docs/design.md#settings-by-gpu) | The MLP's gate and up projections as one matmul (`--no-fuse-mlp`: two) |
 | `--cpu-threads` | 4 | PyTorch's CPU threads and the picture resize threads |
 | `--quant` | `row` | FP8 scale per `row` or per `tensor`, or `none` for BF16; lowered to what the GPU runs |
 | `--no-graphs`, `--no-warm`, `--compile none` | | Turn off CUDA graphs, the startup warm-up, compilation |
@@ -98,8 +101,10 @@ options. A request too large for the GPU's memory gets `503`.
 In short (details, measurements and sources in [docs/design.md](docs/design.md)):
 
 - FP8 weights and activations with a scale per row, and the linears that read one input fused into one matmul.
-- The language model and the vision encoder compiled, and every request shape compiled at startup, so no request
-  waits for a compile.
+- The language model and the vision encoder compiled, and every request shape compiled at startup: short texts
+  before the server answers, the rest in the background.
+- Settings measured per GPU in [one table](docs/design.md#settings-by-gpu); on the RTX PRO 2000 a long input's MLP
+  runs in two halves, where torch's FP8 matmul for it is a third slower.
 - One-question texts replay CUDA graphs, and up to four that arrive together are packed back to back into one
   graph, each its own segment.
 - The last two layers run only for the last tokens when only the last token's answer is read.

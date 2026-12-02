@@ -82,14 +82,23 @@ def warm_picture(width: int, height: int):
     return image
 
 
-# Graph settings measured per GPU (results/gpus.md), by a name in the GPU's: (longest lone text in a graph, buckets).
-# An H100's host CPU makes the engine's pass launch-bound up to 4,096 tokens; elsewhere graphs above 512 tokens lose.
-GRAPH_DEFAULTS = {'H100': (4097, '64,128,256,384,512,640,768,896,1024,1280,1536,1792,2048,2560,3072,3584,4096')}
-GRAPH_DEFAULT = (512, '64,128,256,384,512,640,768,896,1024')
-
-
-def graph_defaults(gpu_name: str) -> tuple[int, str]:
-    return next((v for name, v in GRAPH_DEFAULTS.items() if name in gpu_name), GRAPH_DEFAULT)
+# Settings measured on each GPU (results/gpus.md), by the GPU's exact name; any other GPU takes DEFAULTS, and a flag
+# overrides a value. None of them changes an answer.
+#   graph_max_tokens: the longest lone text that replays a CUDA graph; graph_buckets: the graphs' lengths
+#   mlp_halves_above: an MLP input of more rows (the batch's tokens) runs in two halves (`halve_long_mlps`); 0, never
+SHORT_BUCKETS = '64,128,256,384,512,640,768,896,1024'
+DEFAULTS = {'graph_max_tokens': 512, 'graph_buckets': SHORT_BUCKETS, 'mlp_halves_above': 0}
+GPU_DEFAULTS = {
+    # graphs above 512 tokens lose; the MLP's gate/up FP8 matmul drops from 105 to 63-68 TFLOPS from some 12,000
+    # rows (torch's CUTLASS configuration for that shape): 12,568 tokens 641 -> 564 ms in halves
+    'NVIDIA RTX PRO 2000 Blackwell': {**DEFAULTS, 'mlp_halves_above': 8192},
+    # graphs above 512 tokens gain nothing (0 to 3%) or lose (2 to 7%)
+    'NVIDIA GeForce RTX 4090': DEFAULTS,
+    'NVIDIA A40': DEFAULTS,
+    # the host CPU makes the engine's pass launch-bound: graphs win at every length up to 4,096 (18 to 30%)
+    'NVIDIA H100 80GB HBM3': {**DEFAULTS, 'graph_max_tokens': 4097,
+                              'graph_buckets': SHORT_BUCKETS + ',1280,1536,1792,2048,2560,3072,3584,4096'},
+}
 
 
 def choose_quant(requested: str, capability: tuple[int, int], rowwise_ok: bool) -> str:
@@ -130,6 +139,8 @@ def main():
     parser.add_argument('--freezing', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--shifted-conv', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--graphs', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--mlp-halves-above', type=int, help='an MLP input of more rows runs in two halves, 0 never; '
+                                                             'by GPU')
     parser.add_argument('--graph-max-tokens', type=int, help='longest lone text that replays a graph; by GPU')
     parser.add_argument('--batch-wait-ms', type=float, default=0.0)
     parser.add_argument('--max-batch', type=int, default=4, help='requests answered in one pass, at most')
@@ -162,9 +173,9 @@ def main():
         args.quant = quant
     precision = 'BF16' if args.quant == 'none' else 'FP8'
     gpu_name = torch.cuda.get_device_name()
-    max_tokens, buckets = graph_defaults(gpu_name)
-    args.graph_max_tokens = args.graph_max_tokens or max_tokens
-    args.graph_buckets = args.graph_buckets or buckets
+    for key, value in GPU_DEFAULTS.get(gpu_name, DEFAULTS).items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
     # Every shape a request can bring is compiled during the warm-up, never during a request (a runtime compile
     # held a batch for 44 s): no size tied to another by an accidental equality (duck sizing tied the batch size
     # to a two-element plan tensor), and room for every warmed graph before dynamo would fall back to eager.
@@ -321,6 +332,8 @@ def main():
         # the gates around it (eager inference keeps d1's Triton kernel)
         depthwise = sys.modules[package + '.depthwise']
         sys.modules[package + '.lfm3'].depthwise = lambda padded, weight: depthwise.shifted_sum(padded, weight)
+    if args.mlp_halves_above:
+        halve_long_mlps(torch, backbone, args.mlp_halves_above)
     if args.compile != 'none':
         if not args.freezing:
             model.compile_options = None
@@ -344,36 +357,56 @@ def main():
                 images.append(image.convert('RGB'))
         return request.get('state'), request['questions'], images
 
+    def warm_steps():
+        """Every kind of request once, so that none compiles when it arrives (a compile during a request held a batch
+        for 44 s). The batch worker runs them after the start, one at a time while no request waits; a request of a
+        kind not yet warmed compiles it, and its step then finds it done."""
+        steps = []
+
+        def one(state, media=None):
+            steps.append(lambda: model.system_one(state, WARM_QUESTION, media=media))
+
+        def batch(requests):
+            steps.append(lambda: model.system_one_batch(requests))
+
+        for words in (5, 60, 150, 300, 600, 1200, 2500, 5000):
+            one(warm_text(words))
+        # batches take other paths than one request: padded rows (different lengths) attend through d1's varlen
+        # plan, unpadded ones (equal lengths) without it; both, short and long, at every batch size
+        for size in range(2, args.max_batch + 1):
+            for words in (20, 400, 1500):
+                batch([(warm_text(words + 37 * i), WARM_QUESTION) for i in range(size)])
+                batch([(warm_text(words), WARM_QUESTION)] * size)
+        pictures = [warm_picture(w, h) for w, h in WARM_PICTURES]
+        if args.mlp_halves_above:  # the MLP's halves are a branch of their own: a long text alone, in batches, by a
+            words = args.mlp_halves_above * 11 // 10  # picture (about 1.05 tokens a word)
+            one(warm_text(words))
+            if args.max_batch > 1:
+                each = words // args.max_batch + 200
+                batch([(warm_text(each + 37 * i), WARM_QUESTION) for i in range(args.max_batch)])
+                batch([(warm_text(each), WARM_QUESTION)] * args.max_batch)
+                batch([(warm_text(words), WARM_QUESTION, []), (None, WARM_QUESTION, [pictures[0]])])
+        # pictures compile the vision tower and the language model's picture path: one alone at each size class,
+        # then beside a text and beside another picture
+        for picture in pictures:
+            one(None, [picture])
+        for picture in pictures:
+            batch([(None, WARM_QUESTION, [picture]), (warm_text(60), WARM_QUESTION, [])])
+            batch([(warm_text(400), WARM_QUESTION, []), (None, WARM_QUESTION, [picture])])
+        # the vision tower compiles for each number of pictures a batch holds (1 to --max-batch), and takes another
+        # branch when they all have one size
+        for count in range(2, args.max_batch + 1):
+            batch([(None, WARM_QUESTION, [pictures[i % len(pictures)]]) for i in range(count)])
+            batch([(None, WARM_QUESTION, [pictures[1]])] * count)
+        batch([(None, WARM_QUESTION, [p]) for p in pictures[:args.max_batch - 1]] + [(warm_text(60), WARM_QUESTION, [])])
+        return steps
+
+    # Before the port opens: the CUDA graphs, so short texts, most requests, run at full speed from the first, and the
+    # startup check below. The rest of the warm-up follows in the background (`warm_steps`).
     started = time.perf_counter()
-    if args.warm:
+    if args.warm and graphs is not None:
         with torch.inference_mode():
-            for words in (5, 60, 150, 300, 600, 1200, 2500, 5000):
-                model.system_one(warm_text(words), WARM_QUESTION)
-            # batches take other paths than one request: padded rows (different lengths) attend through d1's
-            # varlen plan, unpadded ones (equal lengths) without it; both, short and long, at every batch size
-            for batch in range(2, args.max_batch + 1):
-                for words in (20, 400, 1500):
-                    model.system_one_batch([(warm_text(words + 37 * i), WARM_QUESTION) for i in range(batch)])
-                    model.system_one_batch([(warm_text(words), WARM_QUESTION)] * batch)
-            # pictures compile the vision tower and the language model's picture path: one alone at each size
-            # class, then beside a text and beside another picture, so no picture request ever compiles
-            pictures = [warm_picture(w, h) for w, h in WARM_PICTURES]
-            for picture in pictures:
-                model.system_one(None, WARM_QUESTION, media=[picture])
-            for picture in pictures:
-                model.system_one_batch([(None, WARM_QUESTION, [picture]), (warm_text(60), WARM_QUESTION, [])])
-                model.system_one_batch([(warm_text(400), WARM_QUESTION, []), (None, WARM_QUESTION, [picture])])
-            # the vision tower compiles for each number of pictures a batch holds (1 to --max-batch), and takes
-            # another branch when they all have one size
-            for count in range(2, args.max_batch + 1):
-                model.system_one_batch([(None, WARM_QUESTION, [pictures[i % len(pictures)]]) for i in range(count)])
-                model.system_one_batch([(None, WARM_QUESTION, [pictures[1]])] * count)
-            model.system_one_batch([(None, WARM_QUESTION, [p]) for p in pictures[:args.max_batch - 1]]
-                                   + [(warm_text(60), WARM_QUESTION, [])])
-            if graphs is not None:
-                graphs.capture_all()
-        torch.cuda.synchronize()
-    print(f'Warm-up: {time.perf_counter() - started:.1f} s', flush=True)
+            graphs.capture_all()
 
     # Verify actual FP8 GEMM in this model, rather than relying on a dtype label.
     probe = {'state': 'The sky is blue.', 'questions': {'check': {'type': 'choice',
@@ -391,6 +424,8 @@ def main():
         raise RuntimeError(f'{precision} startup decision check failed')
     gc.collect()
     torch.cuda.empty_cache()
+    steps = warm_steps() if args.warm else []
+    warmed = [0]  # steps done
     recipe = ('bf16' if args.quant == 'none' else
               f"torchao-fp8-e4m3fn-w8a8-{'perrow' if args.quant == 'row' else 'pertensor'}"
               f"{'-fused' if args.fuse else ''}{'' if args.fp4 == 'none' else '-nvfp4-' + args.fp4 + '-rowscale'}"
@@ -404,6 +439,7 @@ def main():
         'nvfp4_linear_layers': len(fp4_names) if args.quant != 'none' else 0, 'vision_fp8_linear_layers': vision_linears, 'fp8_attention': args.fp8_attention, 'fast_pictures': args.fast_pictures, 'fused_projections': args.fuse, 'compiled': args.compile, 'cuda_graphs': graphs is not None,
         'graph_max_tokens': args.graph_max_tokens if graphs is not None else None,
         'graph_buckets': graphs.buckets if graphs is not None else None, 'max_batch': args.max_batch,
+        'mlp_halves_above': args.mlp_halves_above, 'gpu_defaults': gpu_name if gpu_name in GPU_DEFAULTS else 'other GPU',
         'compute_capability': f'{capability[0]}.{capability[1]}',
         'verified_fp8_ops': fp8_ops, 'torch': torch.__version__, 'torchao': torchao.__version__,
         'script_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -473,8 +509,26 @@ def main():
         for job in batch:
             complete_batch([job])
 
+    def warm_step():
+        try:
+            with torch.inference_mode():
+                steps[warmed[0]]()
+        except Exception as exc:  # a request of that kind compiles it instead
+            print('Warm-up step failed:', type(exc).__name__, flush=True)
+        warmed[0] += 1
+        if warmed[0] == len(steps):
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            print(f'Warm-up: {time.perf_counter() - started:.1f} s', flush=True)
+
     def batch_worker():
         while True:
+            if warmed[0] < len(steps):
+                with arrived:
+                    idle = not waiting
+                if idle:
+                    warm_step()
+                    continue
             first = take()
             batch = [first]
             deadline = first[1] + batch_wait
@@ -520,8 +574,10 @@ def main():
         def do_GET(self):
             if 'Transfer-Encoding' in self.headers or self.headers.get('Content-Length', '0') != '0':
                 self.close_connection = True
-            if self.path == '/health':
-                self.respond(200, {'status': 'ok', 'model': 'd1', 'precision': precision, 'quantization': report})
+            if self.path == '/health':  # warming: the warm-up's later steps still run (a request may compile)
+                self.respond(200, {'status': 'ok' if warmed[0] == len(steps) else 'warming',
+                                   'warm_up_steps': f'{warmed[0]}/{len(steps)}', 'model': 'd1', 'precision': precision,
+                                   'quantization': report})
             else:
                 self.respond(404, {'error': 'Not found'})
 
@@ -575,8 +631,28 @@ def main():
             self.server_name, self.server_port = self.server_address[:2]
 
     server = Server((args.host, args.port), Handler)
-    print(f'Ready: d1 {precision} on {args.host}:{args.port}', flush=True)
+    print(f'Ready: d1 {precision} on {args.host}:{args.port} after {time.perf_counter() - started:.1f} s; '
+          f'{len(steps)} warm-up steps follow', flush=True)
     server.serve_forever()
+
+
+def halve_long_mlps(torch, backbone, above: int) -> None:
+    """Each language-model MLP takes an input of more than `above` rows as two halves. On the RTX PRO 2000 torch's
+    rowwise FP8 matmul for the gate/up projection (N 15,360) runs at about 105 TFLOPS up to some 11,000 rows and at
+    63 to 68 from 12,000 (another CUTLASS configuration); a half's runs at 105. Under torch.compile the row count is a
+    guard, so the warm-up sends inputs above it."""
+    for m in backbone.modules():
+        if type(m).__name__ != 'Lfm3MLP':
+            continue
+
+        def forward(x, whole=m.forward):
+            rows = x.numel() // x.shape[-1]
+            if rows <= above:
+                return whole(x)
+            flat = x.reshape(rows, x.shape[-1])
+            return torch.cat([whole(flat[:rows // 2]), whole(flat[rows // 2:])]).reshape(*x.shape[:-1], -1)
+
+        m.forward = forward
 
 
 def fuse_linears(torch, backbone) -> None:

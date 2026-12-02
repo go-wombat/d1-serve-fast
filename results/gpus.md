@@ -249,7 +249,7 @@ Other runs, server ms (bursts: client):
 
 Compute capability 12.0, 16311 MiB, power limit 70.00 W; Office workstation, 20 threads of an Intel Core i7-12700; two other model servers held 9 GB of the GPU memory. Precision: FP8. Pictures set `60c65200664a360b`.
 
-Warm-up from an empty compile cache: release 657 s. Compiles after the warm-up in the stress test: release 0.
+Warm-up from an empty compile cache: release 657 s, gate-up-apart 694 s, mlp-halves 1304 s. Compiles after the warm-up in the stress test: release 0, gate-up-apart 0, mlp-halves 0.
 
 | Request | Stock, server | Release, server | Stock, client | Release, client |
 | --- | ---: | ---: | ---: | ---: |
@@ -274,37 +274,54 @@ Warm-up from an empty compile cache: release 657 s. Compiles after the warm-up i
 
 Decisions against the stock engine on this GPU: mean change of P(yes) / largest / decisions on the other side of 0.5.
 
-| Set | Release |
-| --- | ---: |
-| 200 texts | 0.0048 / 0.096 / 0 |
-| 1,050 borderline texts | 0.0191 / 0.101 / 28 |
-| the same, four at once | 0.0191 / 0.101 / 27 |
-| 120 long documents | 0.0199 / 0.102 / 5 |
-| 88 pictures | 0.0100 / 0.081 / 0 |
-| stock, four at once | 0.0036 / 0.023 / 4 |
+| Set | Release | gate-up-apart | mlp-halves |
+| --- | ---: | ---: | ---: |
+| 200 texts | 0.0048 / 0.096 / 0 | 0.0044 / 0.069 / 0 | 0.0044 / 0.044 / 0 |
+| 1,050 borderline texts | 0.0191 / 0.101 / 28 | 0.0192 / 0.089 / 24 | 0.0190 / 0.098 / 27 |
+| the same, four at once | 0.0191 / 0.101 / 27 | 0.0191 / 0.089 / 23 | 0.0190 / 0.098 / 24 |
+| 120 long documents | 0.0199 / 0.102 / 5 | 0.0199 / 0.068 / 1 | 0.0205 / 0.078 / 3 |
+| 88 pictures | 0.0100 / 0.081 / 0 | 0.0073 / 0.048 / 0 | 0.0102 / 0.092 / 1 |
+| stock, four at once | 0.0036 / 0.023 / 4 | | |
 
 Lone texts by length (`bench/sweep.py`), server ms:
 
-| Tokens | release |
-| ---: | ---: |
-| 367 | 15 |
-| 471 | 19 |
-| 517 | 23 |
-| 591 | 25 |
-| 647 | 28 |
-| 722 | 29 |
-| 781 | 32 |
-| 839 | 33 |
-| 906 | 36 |
-| 960 | 36 |
-| 1,015 | 38 |
-| 1,148 | 41 |
-| 1,293 | 49.5 |
-| 1,509 | 54 |
-| 1,767 | 63 |
-| 2,035 | 74 |
-| 2,437 | 91.5 |
-| 3,083 | 113 |
-| 3,789 | 142 |
+| Tokens | release | gate-up-apart | mlp-halves |
+| ---: | ---: | ---: | ---: |
+| 367 | 15 | 16 | 15 |
+| 471 | 19 | 20 | 19 |
+| 517 | 23 | 23 | 23 |
+| 591 | 25 | 24 | 24 |
+| 647 | 28 | 28 | 27 |
+| 722 | 29 | 29 | 27 |
+| 781 | 32 | 33 | 32 |
+| 839 | 33 | 34 | 32 |
+| 906 | 36 | 35.5 | 35 |
+| 960 | 36 | 38 | 36.5 |
+| 1,015 | 38 | 38.5 | 38 |
+| 1,148 | 41 | 41.5 | 41 |
+| 1,293 | 49.5 | 49.5 | 49 |
+| 1,509 | 54 | 55 | 54 |
+| 1,767 | 63 | 63 | 63.5 |
+| 2,035 | 74 | 74 | 73 |
+| 2,437 | 91.5 | 91 | 91 |
+| 3,083 | 113 | 114 | 114 |
+| 3,789 | 142 | 142 | 142 |
+
+Other runs, server ms (bursts: client):
+
+| Request | Release | gate-up-apart | mlp-halves |
+| --- | ---: | ---: | ---: |
+| 54 tokens | 7 | 7 | 7 |
+| 87 tokens | 8 | 8 | 7 |
+| 202 tokens | 11 | 11 | 11 |
+| 411 tokens | 20 | 20 | 19 |
+| 829 tokens | 32 | 33 | 32 |
+| 1,609 tokens | 59 | 59 | 59 |
+| 3,187 tokens | 116 | 116 | 116 |
+| 6,309 tokens | 252 | 254 | 253 |
+| 12,568 tokens | 642 | 602 | 564 |
+| 2 at once | 12.2 | 14.8 | 16.1 |
+| 4 at once | 23.4 | 25.1 | 24.9 |
+| 8 at once | 40.1 | 35.9 | 37.9 |
 
 `bench/kernels.py`: attention at 13k tokens, ms: flash_attention 24.931, cudnn_attention 24.042, efficient_attention 59.549; the MLP matmul sustained for 6 s: 95 TFLOPS (FP8).

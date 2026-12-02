@@ -52,15 +52,22 @@ serve() {  # serve NAME FLAGS...: start a server, wait out its warm-up
   TORCH_LOGS=recompiles TORCHINDUCTOR_CACHE_DIR=$WORK/cache-$name/inductor TRITON_CACHE_DIR=$WORK/cache-$name/triton \
     python -m d1_serve_fast --checkpoint "$CHECKPOINT" --port "$PORT" "$@" > "$WORK/logs/$name.log" 2>&1 &
   echo $! > "$WORK/server.pid"
-  local start=$(date +%s)
-  until python -c "import sys, urllib.request; sys.stdout.write(urllib.request.urlopen('$URL/health').read().decode())" \
-      > "$OUT/$name.health.json" 2>/dev/null; do
+  local start=$(date +%s) code
+  rm -f "$OUT/$name.ready-s.txt"
+  while true; do  # /health: 2 no answer yet, 1 answering while the warm-up's later steps run, 0 warmed up
+    python -c "import json, sys, urllib.request
+try: d = json.loads(urllib.request.urlopen('$URL/health').read())
+except Exception: sys.exit(2)
+json.dump(d, sys.stdout); sys.exit(d['status'] != 'ok')" > "$OUT/$name.health.json" 2>/dev/null
+    code=$?
+    [ $code -le 1 ] && [ ! -f "$OUT/$name.ready-s.txt" ] && echo "$(( $(date +%s) - start ))" > "$OUT/$name.ready-s.txt"
+    [ $code -eq 0 ] && break
     sleep 5
     kill -0 "$(cat "$WORK/server.pid")" 2>/dev/null || { step "$name: the server stopped, see $WORK/logs/$name.log"; return 1; }
   done
   echo "$(( $(date +%s) - start ))" > "$OUT/$name.warmup-s.txt"
   wc -l < "$WORK/logs/$name.log" > "$WORK/$name.ready-line"
-  step "$name up after $(cat "$OUT/$name.warmup-s.txt") s"
+  step "$name answering after $(cat "$OUT/$name.ready-s.txt") s, warmed up after $(cat "$OUT/$name.warmup-s.txt") s"
 }
 
 halt() {

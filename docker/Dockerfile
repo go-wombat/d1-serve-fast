@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev l
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir torch==2.14.0 torchvision==0.29.0 --index-url https://download.pytorch.org/whl/cu130
-RUN pip install --no-cache-dir torchao==0.17.0 transformers==5.22.1 huggingface_hub==2.4.0 tokenizers==0.23.3 \
+RUN pip install --no-cache-dir torchao==0.17.0 transformers==5.22.1 accelerate==1.16.0 huggingface_hub==2.4.0 tokenizers==0.23.3 \
     safetensors==0.8.0 pillow==12.3.0 numpy==2.5.4
 
 COPY d1_serve_fast /app/d1_serve_fast

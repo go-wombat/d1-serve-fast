@@ -1,0 +1,54 @@
+# d1-serve-fast on an NVIDIA Jetson with JetPack 6 (L4T R36.4, CUDA 12.6), such as an Orin Nano. Orin's GPU (sm_87)
+# has no FP8, so the server runs BF16 (and needs no torchao). PyTorch, torchvision and Triton for Jetson come from the
+# Jetson AI Lab index.
+#   docker build -f docker/Dockerfile.jetson -t d1-serve-fast:jetson .
+FROM nvcr.io/nvidia/l4t-jetpack:r36.4.0
+
+# gcc builds Triton's kernel launchers at startup; libgomp for PyTorch's CPU ops
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-dev gcc libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# by URL: pip would prefer PyPI's manylinux torch for aarch64 servers, which does not run on a Jetson's GPU
+ARG W=https://pypi.jetson-ai-lab.io/jp6/cu126/+f
+RUN pip3 install --no-cache-dir \
+    "$W/46b/b8b13f844b211/torch-2.11.0-cp310-cp310-linux_aarch64.whl#sha256=46bb8b13f844b2111f6f41abc703d01075a7185e0c587cb002e957ede2b8c8a3" \
+    "$W/d11/6f08d3d62417d/torchvision-0.26.0-cp310-cp310-linux_aarch64.whl#sha256=d116f08d3d62417dc36cbf41923e491b8b49b77399575f0878ae391e6e77a159" \
+    "$W/e68/f6e7348753f16/triton-3.6.0-cp310-cp310-linux_aarch64.whl#sha256=e68f6e7348753f168980f2d717fa28d37b47dad1a8892bb7078cf551fee27a98" \
+    "$W/543/f621c5929ad1a/torchao-0.13.0-cp39-abi3-linux_aarch64.whl#sha256=543f621c5929ad1a942fd9b6728a486e239b5db351b45842c57ce65924ae26b0"
+# torchao 0.13, the index's, does not import on torch 2.11, and BF16 needs none
+RUN pip3 uninstall -y torchao
+RUN apt-get update && apt-get install -y --no-install-recommends libopenblas0 && rm -rf /var/lib/apt/lists/*  # torch's CPU BLAS
+# Jetson AI Lab's torch links cuDSS, which JetPack 6 does not ship: PyPI's aarch64 build, which torch only needs to load,
+# without its dependencies (PyPI's cuBLAS for aarch64 servers fails on a Jetson: CUBLAS_STATUS_ALLOC_FAILED)
+RUN pip3 install --no-cache-dir --no-deps nvidia-cudss-cu12==0.7.1.6 \
+    && dirname "$(find /usr/local/lib/python3.10/dist-packages/nvidia -name 'libcudss.so.0' | head -1)" \
+       > /etc/ld.so.conf.d/cudss.conf && ldconfig
+# every library torch links is there but libcuda, which the NVIDIA runtime mounts when a container starts
+RUN for f in /usr/local/lib/python3.10/dist-packages/torch/lib/*.so*; do ldd "$f"; done | grep "not found" \
+    | grep -v libcuda.so.1 | sort -u | (! grep .)
+# transformers from 5.21 needs Python 3.11; JetPack 6 and Jetson's torch are 3.10 (d1-2B was made on 5.19)
+RUN pip3 install --no-cache-dir transformers==5.20.2 accelerate==1.15.0 huggingface_hub==2.4.0 tokenizers==0.23.3 safetensors==0.8.0 \
+    pillow==12.3.0 "numpy<2.3"
+
+RUN ln -sf /usr/bin/python3 /usr/local/bin/python  # the bench scripts call python
+
+COPY d1_serve_fast /app/d1_serve_fast
+WORKDIR /app
+
+# The checkpoint (d1-2B or d1-Omni-2B) is mounted at /models/checkpoint; the compile caches persist in /cache
+# Triton for Jetson ships no CUDA headers and no ptxas for this GPU: JetPack's. Inductor compiles in this process
+# alone: its worker processes, each with torch, do not fit beside the model in 8 GB shared with the CPU.
+ENV CPATH=/usr/local/cuda/include \
+    TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas \
+    TRITON_CUOBJDUMP_PATH=/usr/local/cuda/bin/cuobjdump \
+    TRITON_NVDISASM_PATH=/usr/local/cuda/bin/nvdisasm \
+    TORCHINDUCTOR_COMPILE_THREADS=1 \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    PYTHONUNBUFFERED=1 \
+    TORCHINDUCTOR_CACHE_DIR=/cache/inductor \
+    TRITON_CACHE_DIR=/cache/triton
+
+EXPOSE 8080
+CMD ["python3", "-m", "d1_serve_fast", "--checkpoint", "/models/checkpoint", "--host", "0.0.0.0", "--port", "8080", \
+     "--fast-pictures"]

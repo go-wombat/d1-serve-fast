@@ -28,7 +28,7 @@ step() { echo "$(date +%T) $*" | tee -a "$WORK/status"; }
 setup() {
   python3 -m venv "$WORK/venv" && . "$WORK/venv/bin/activate"
   pip install -q torch==2.14.0 torchvision==0.29.0 --index-url https://download.pytorch.org/whl/cu130
-  pip install -q torchao==0.17.0 transformers==5.22.1 huggingface_hub==2.4.0 tokenizers==0.23.3 safetensors==0.8.0 \
+  pip install -q torchao==0.17.0 transformers==5.22.1 accelerate==1.16.0 huggingface_hub==2.4.0 tokenizers==0.23.3 safetensors==0.8.0 \
     pillow==12.3.0 numpy==2.5.4
   [ -f "$CHECKPOINT/config.json" ] || hf download LiquidAI/d1-2B --local-dir "$CHECKPOINT"
   step setup done

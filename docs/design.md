@@ -233,6 +233,41 @@ Against its own engine the borderline set moves 43 decisions (d1-2B: 28), all wh
 0.551; the 200 texts none, the long documents 3, the pictures 2; the 62 clips none, alone and four at once (mean
 change 0.005), the 200 texts with the question spoken none.
 
+## Jetson Orin Nano
+
+A Jetson Orin Nano Super (Ampere, sm_87, 8 SMs; 8 GB that the CPU and the GPU share; JetPack 6, CUDA 12.6) with a
+thermal camera's frames, asked where the aircraft is (`box`), one at a time. It needs its own image
+([docker/Dockerfile.jetson](../docker/Dockerfile.jetson)): torch 2.11, torchvision and Triton for Jetson from the Jetson
+AI Lab index, transformers 5.20 (later ones need Python 3.11, Jetson's torch is 3.10), cuDSS from PyPI without its
+dependencies (its cuBLAS for aarch64 servers fails on a Jetson), JetPack's CUDA headers and ptxas for Triton, and one
+compile thread (inductor's worker processes do not fit beside the model).
+
+The memory was the work. The model in BF16 is 3.6 GB; at rest the system leaves the GPU about 5 GB. The server now
+loads the weights straight to the GPU (a copy in host memory first needed both), drops the weight files from the page
+cache before and after (the GPU's allocations do not reclaim it on a Jetson), fuses the projections without a
+concatenated copy and returns each original's memory at once, and runs the BF16 picture check before fusing only when
+it quantizes to FP8 (run there, it fragmented 0.7 GB). With it the server starts in BF16 with some 150 MB to spare.
+
+Server ms (the checkpoint's own engine eager; this server with its defaults), and the boxes against the engine's:
+
+| Request | Its engine | BF16 | INT8 |
+| --- | ---: | ---: | ---: |
+| Thermal frame, 640×512 (413 tokens) | 399 | **295** | **230** |
+| Frame, 960×576 | 606 | **439** | **353** |
+| Frame, 1280×720 | 888 | **633** | **532** |
+| Crop, 384×384 | 233 | **170** | **138** |
+
+Where a 640×512 frame's 306 ms go (BF16): matmuls 226 ms, at about 9.8 TFLOPS, this GPU's BF16 rate; fused
+element-wise 25, attention 10; the GPU waits on the CPU 35 ms (600 kernels). So the rest is the precision: Ampere's
+INT8 tensor cores run these shapes 1.6–2.8× faster than BF16 (the MLP's gate/up only as two matmuls of 7,680), and
+`--quant int8` takes the language model's linears to W8A8 (weights INT8 with a scale per output channel, inputs with a
+scale per row, `torch._int_mm`), half the memory too. The picture tower stays BF16.
+
+Boxes, on 52 synthetic thermal crops with the true box and 90 frames of sample videos: BF16 moves an edge by 0.003 of
+the picture at most, finds the same (28 of 39 with IoU ≥ 0.5, all 13 empty ones empty), and agrees on the frames but 2
+whose presence is about even; INT8 moves an edge by 0.022 at most (IoU with the engine's box 0.974), finds the same 28,
+and differs on one frame's presence. A frame of a size not compiled yet takes up to 5 minutes once.
+
 ## Settings by GPU
 
 What differs from GPU to GPU is one table in the server, `GPU_DEFAULTS`, with a row for each GPU it was measured

@@ -35,6 +35,14 @@ How many times faster than [SGLang](docs/design.md#against-sglang) on the same R
 | Text, 750 words | **2.8×**<br><sub>36 → 13 ms</sub> |
 | 8 texts at once | **4.2×**<br><sub>85 → 20 ms</sub> |
 
+On a [Jetson Orin Nano](docs/design.md#jetson-orin-nano) (8 GB, JetPack 6), a thermal camera's 640×512 frame with a
+`box` question, how many times faster than the checkpoint's own engine:
+
+| | BF16 | INT8 (`--quant int8`) |
+| --- | :---: | :---: |
+| Frame, 640×512 | **1.35×**<br><sub>399 → 295 ms</sub> | **1.74×**<br><sub>399 → 230 ms</sub> |
+| Crop, 384×384 | **1.37×**<br><sub>233 → 170 ms</sub> | **1.68×**<br><sub>233 → 138 ms</sub> |
+
 [d1-Omni-2B](docs/design.md#d1-omni-2b), how many times faster than its own engine on the same card:
 
 | | RTX PRO 2000 |
@@ -129,7 +137,7 @@ options. A request too large for the GPU's memory gets `503`.
 | `--graph-buckets` | [by GPU](docs/design.md#settings-by-gpu) | Token lengths of the CUDA graphs |
 | `--mlp-halves-above` | [by GPU](docs/design.md#settings-by-gpu) | An MLP input of more tokens runs in two halves; 0 never |
 | `--cpu-threads` | 4 | PyTorch's CPU threads and the picture resize threads |
-| `--quant` | `row` | FP8 scale per `row` or per `tensor`, or `none` for BF16; lowered to what the GPU runs |
+| `--quant` | `row` | FP8 scale per `row` or per `tensor`, `int8` (W8A8, for Ampere and Jetson Orin), or `none` for BF16; lowered to what the GPU runs |
 | `--no-graphs`, `--no-warm`, `--compile none` | | Turn off CUDA graphs, the startup warm-up, compilation |
 | `--fp4 mlp`, `--fp8-attention`, `--vision-fp8` | off | Experiments; see [why they are off](docs/design.md#tested-and-left-off) |
 
@@ -157,6 +165,8 @@ In short (details, measurements and sources in [docs/design.md](docs/design.md))
   Blackwell); on an older GPU the server falls back to BF16, and to a scale per tensor where torch has no rowwise
   FP8 matmul, and says so at startup. Tested on an H100, an RTX 4090, an A40 and an RTX PRO
   2000 ([Speed](#speed)).
+- A Jetson Orin with JetPack 6: [docker/Dockerfile.jetson](docker/Dockerfile.jetson). On an 8 GB Orin Nano the model in
+  BF16 leaves little memory; `--quant int8` halves the language model's weights.
 - About 3 GB of GPU memory at rest, plus room for the longest request or batch.
 - d1-Omni-2B: one clip a request, WAV only (MP3, FLAC or OGG converted before). The picture tower and the audio
   encoder stay BF16.

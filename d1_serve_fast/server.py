@@ -173,7 +173,10 @@ GPU_DEFAULTS = {
 
 def choose_quant(requested: str, capability: tuple[int, int], rowwise_ok: bool) -> str:
     """The FP8 scaling this GPU can run: FP8 needs FP8 tensor cores (compute capability 8.9, Ada, or newer), else
-    BF16; a scale per row needs torch's rowwise FP8 matmul for this GPU, else a scale per tensor."""
+    BF16; a scale per row needs torch's rowwise FP8 matmul for this GPU, else a scale per tensor. INT8, asked for,
+    needs INT8 tensor cores (8.0, Ampere)."""
+    if requested == 'int8':
+        return 'int8' if capability >= (8, 0) else 'none'
     if requested == 'none' or capability < (8, 9):
         return 'none'
     if requested == 'row' and not rowwise_ok:
@@ -199,7 +202,7 @@ def main():
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, required=True)
-    parser.add_argument('--quant', choices=['none', 'tensor', 'row'], default='row')
+    parser.add_argument('--quant', choices=['none', 'tensor', 'row', 'int8'], default='row')
     parser.add_argument('--fp4', choices=['none', 'mlp', 'all'], default='none')  # NVFP4 W4A4 for these linears
     parser.add_argument('--fp8-attention', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--vision-fp8', action=argparse.BooleanOptionalAction, default=False)
@@ -221,8 +224,11 @@ def main():
     args = parser.parse_args()
 
     import torch
-    import torchao
-    from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerRow, PerTensor, quantize_
+    try:  # FP8 and NVFP4 need torchao; BF16 does not (the Jetson image has none)
+        import torchao
+        from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerRow, PerTensor, quantize_
+    except ImportError:
+        torchao = None
     from PIL import Image, ImageOps
 
     torch.set_num_threads(args.cpu_threads)
@@ -237,11 +243,13 @@ def main():
     if (args.fp8_attention or args.vision_fp8) and capability < (8, 9):
         raise SystemExit('--fp8-attention and --vision-fp8 need FP8 tensor cores (Ada or newer)')
     quant = choose_quant(args.quant, capability, args.quant == 'row' and capability >= (8, 9) and fp8_rowwise_works(torch))
+    if torchao is None and (quant in ('row', 'tensor') or args.fp4 != 'none' or args.vision_fp8):
+        raise SystemExit('FP8 and NVFP4 need torchao, which is not installed: pip install torchao, or --quant none')
     if quant != args.quant:
         print(f"--quant {args.quant} is not available on this GPU (compute capability {capability[0]}.{capability[1]}): "
               f"--quant {quant}", flush=True)
         args.quant = quant
-    precision = 'BF16' if args.quant == 'none' else 'FP8'
+    precision = {'none': 'BF16', 'int8': 'INT8'}.get(args.quant, 'FP8')
     gpu_name = torch.cuda.get_device_name()
     for key, value in GPU_DEFAULTS.get(gpu_name, DEFAULTS).items():
         if getattr(args, key) is None:
@@ -255,8 +263,14 @@ def main():
     torch._dynamo.config.recompile_limit = 64
     torch.backends.cuda.enable_cudnn_sdp(False)
     from transformers import AutoModel
-    model = AutoModel.from_pretrained(str(args.checkpoint), trust_remote_code=True,
-                                      dtype=torch.bfloat16, attn_implementation='sdpa').eval().to('cuda')
+    # straight to the GPU where accelerate is there (transformers needs it for that): a copy in host memory first needs
+    # twice the weights where the CPU and the GPU share one memory (3.6 + 3.6 GB did not fit an 8 GB Orin Nano)
+    import importlib.util
+    straight = {'device_map': 'cuda'} if importlib.util.find_spec('accelerate') else {}
+    drop_file_cache(args.checkpoint)
+    model = AutoModel.from_pretrained(str(args.checkpoint), trust_remote_code=True, dtype=torch.bfloat16,
+                                      attn_implementation='sdpa', **straight).eval().to('cuda')
+    drop_file_cache(args.checkpoint)
     model.fuse_projections = lambda: None  # fused below, as linears torchao quantizes
     _ = model.engine  # its lazy initialization calls model.to(), outside inference_mode
     package = type(model).__module__.rsplit('.', 1)[0]
@@ -266,11 +280,15 @@ def main():
 
     color = {'color': {'type': 'choice', 'instructions': 'What color is the image?',
                        'criteria': {'blue': 'Blue', 'red': 'Red'}}}
-    print('BF16 image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
-          flush=True)
+    if args.quant in ('row', 'tensor'):  # the unquantized answer, to compare with the FP8 model's below (BF16 and INT8
+        # check there alone: run here, before fusing, it fragmented the memory of an 8 GB Jetson by 0.7 GB, and fusing
+        # ran out)
+        print('BF16 image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
+              flush=True)
     backbone = model.model.language_model
 
     if args.fuse:
+        torch.cuda.empty_cache()  # the sanity check's blocks back first: on an 8 GB Jetson the fusing ran out of memory
         fuse_linears(torch, backbone)
     linears = [(name, module) for name, module in backbone.named_modules() if isinstance(module, torch.nn.Linear)]
 
@@ -283,7 +301,9 @@ def main():
         return eligible(module, name) and (args.fp4 == 'all' or (args.fp4 == 'mlp' and '.feed_forward.' in name))
 
     fp4_names = {name for name, module in linears if fp4(module, name)}
-    if args.quant != 'none':
+    if args.quant == 'int8':
+        int8_linears(torch, backbone, eligible_names)
+    elif args.quant != 'none':
         if fp4_names:  # NVFP4 (FP4 values, an FP8 scale for each 16), weights and activations; FP8 elsewhere
             from .experimental.fp4 import NVFP4Linear
             modules = dict(backbone.named_modules())
@@ -521,7 +541,7 @@ def main():
         torch.cuda.synchronize()
     fp8_ops = {event.key: event.count for event in trace.key_averages()
                if 'scaled_mm' in event.key or 'f8f8' in event.key or 'fp8' in event.key.lower()}
-    if args.quant != 'none' and not fp8_ops and not (graphs is not None and graphs.replays):
+    if args.quant in ('row', 'tensor') and not fp8_ops and not (graphs is not None and graphs.replays):
         raise RuntimeError('No real FP8 GEMM was observed in the model')
     if response['answers']['check']['choice'] != 'blue':
         raise RuntimeError(f'{precision} startup decision check failed')
@@ -530,13 +550,14 @@ def main():
     steps = warm_steps() if args.warm else []
     warmed = [0]  # steps done
     recipe = ('bf16' if args.quant == 'none' else
+              f"int8-w8a8-perrow{'-fused' if args.fuse else ''}-language" if args.quant == 'int8' else
               f"torchao-fp8-e4m3fn-w8a8-{'perrow' if args.quant == 'row' else 'pertensor'}"
               f"{'-fused' if args.fuse else ''}{'' if args.fp4 == 'none' else '-nvfp4-' + args.fp4 + '-rowscale'}"
               f"{'-fp8attn' if args.fp8_attention else ''}{'-visionfp8' if args.vision_fp8 else ''}-language-v2")
     report = {
-        'recipe': recipe, 'weight_dtype': 'bfloat16' if args.quant == 'none' else 'float8_e4m3fn',
-        'activation_dtype': 'bfloat16' if args.quant == 'none' else 'float8_e4m3fn',
-        'scaling': {'none': None, 'row': 'per-row', 'tensor': 'per-tensor'}[args.quant],
+        'recipe': recipe, 'weight_dtype': {'none': 'bfloat16', 'int8': 'int8'}.get(args.quant, 'float8_e4m3fn'),
+        'activation_dtype': {'none': 'bfloat16', 'int8': 'int8'}.get(args.quant, 'float8_e4m3fn'),
+        'scaling': {'none': None, 'row': 'per-row', 'tensor': 'per-tensor', 'int8': 'per-row'}[args.quant],
         'quantized_scope': 'language-model Linear layers',
         'linear_layers': len(linears), 'fp8_linear_layers': len(eligible_names) if args.quant != 'none' else 0,
         'nvfp4_linear_layers': len(fp4_names) if args.quant != 'none' else 0, 'vision_fp8_linear_layers': vision_linears, 'fp8_attention': args.fp8_attention, 'fast_pictures': args.fast_pictures, 'fused_projections': args.fuse, 'compiled': args.compile, 'cuda_graphs': graphs is not None,
@@ -544,7 +565,7 @@ def main():
         'graph_buckets': graphs.buckets if graphs is not None else None, 'max_batch': args.max_batch,
         'mlp_halves_above': args.mlp_halves_above, 'gpu_defaults': gpu_name if gpu_name in GPU_DEFAULTS else 'other GPU',
         'compute_capability': f'{capability[0]}.{capability[1]}',
-        'verified_fp8_ops': fp8_ops, 'torch': torch.__version__, 'torchao': torchao.__version__,
+        'verified_fp8_ops': fp8_ops, 'torch': torch.__version__, 'torchao': torchao.__version__ if torchao else None,
         'script_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'native_max_pixels': model.engine.max_pixels, 'checkpoint': 'LiquidAI/d1-2B',
     }
@@ -738,6 +759,60 @@ def main():
     server.serve_forever()
 
 
+def int8_linears(torch, backbone, names) -> None:
+    """W8A8 INT8 for a GPU without FP8 (Ampere, such as a Jetson Orin), asked for with --quant int8: each named linear's
+    weights INT8 with a scale per output channel, its input INT8 with a scale per row, multiplied on the INT8 tensor
+    cores (torch._int_mm, INT32 sums), at half the weights' memory. An output wider than 8,192 (the MLP's gate/up)
+    is two matmuls, faster on an Orin; an input of 16 rows or fewer is padded, as torch._int_mm needs more."""
+    modules = dict(backbone.named_modules())
+    for name in names:
+        lin = modules[name]
+        w = lin.weight.detach()
+        scale = torch.empty(w.shape[0], 1, device=w.device, dtype=torch.float32)
+        q = torch.empty(w.shape, device=w.device, dtype=torch.int8)
+        for i in range(0, w.shape[0], 2048):  # in row blocks: a float32 copy of a whole weight is memory a Jetson lacks
+            block = w[i:i + 2048].float()
+            scale[i:i + 2048] = block.abs().amax(1, keepdim=True).clamp(min=1e-12) / 127
+            q[i:i + 2048] = (block / scale[i:i + 2048]).round().clamp(-127, 127).to(torch.int8)
+        half = w.shape[0] // 2 if w.shape[0] > 8192 else w.shape[0]
+        lin.int8_parts = [q[:half], q[half:]] if half < w.shape[0] else [q]
+        lin.int8_scale = scale.t().contiguous()
+        lin.weight = None
+        lin.forward = types.MethodType(int8_forward, lin)
+        del w, q
+        torch.cuda.empty_cache()
+
+
+def int8_forward(self, x):
+    import torch
+    shape = x.shape
+    x = x.reshape(-1, shape[-1])
+    rows = x.shape[0]
+    if rows <= 16:
+        x = torch.nn.functional.pad(x, (0, 0, 0, 32 - rows))
+    scale = x.abs().amax(-1, keepdim=True).float().clamp(min=1e-12) / 127  # a row of zeros keeps a scale above zero
+    q = (x.float() / scale).round().clamp(-127, 127).to(torch.int8)
+    y = torch.cat([torch._int_mm(q, part.t()) for part in self.int8_parts], dim=1) if len(self.int8_parts) > 1 \
+        else torch._int_mm(q, self.int8_parts[0].t())
+    y = (y.float() * scale * self.int8_scale).to(torch.bfloat16)
+    return y[:rows].reshape(*shape[:-1], -1)
+
+
+def drop_file_cache(checkpoint: Path) -> None:
+    """The checkpoint's weight files out of the page cache, before and after they are read. Where the CPU and the GPU
+    share one memory (a Jetson), the GPU's allocations do not reclaim it: a second start right after a first, the
+    3.6 GB file still cached, ran out of memory loading the model on an 8 GB Orin Nano."""
+    for path in Path(checkpoint).glob('*.safetensors'):
+        try:
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+        except (OSError, AttributeError):  # not Linux, or not readable: nothing to drop
+            pass
+
+
 def halve_long_mlps(torch, backbone, above: int) -> None:
     """Each language-model MLP takes an input of more than `above` rows as two halves. On the RTX PRO 2000 torch's
     rowwise FP8 matmul for the gate/up projection (N 15,360) runs at about 105 TFLOPS up to some 11,000 rows and at
@@ -788,13 +863,15 @@ def fuse_linears(torch, backbone) -> None:
         sizes = [lin.out_features for lin in linears]
         w = linears[0].weight
         fused = nn.Linear(linears[0].in_features, sum(sizes), bias=False, device=w.device, dtype=w.dtype)
-        with torch.no_grad():
-            fused.weight.copy_(torch.cat([lin.weight for lin in linears]))
+        with torch.no_grad():  # part by part, without a concatenated copy beside the fused weight
+            for lin, start in zip(linears, itertools.accumulate([0, *sizes])):
+                fused.weight[start:start + lin.out_features].copy_(lin.weight)
         fused.requires_grad_(False)
         m.fused_linear = fused
         for i, n in enumerate(names):
             setattr(m, n, Part(fused, i, sizes))
-    torch.cuda.empty_cache()
+        del linears, w  # the originals' memory back to the device at once: on a Jetson the next fused weight needs it
+        torch.cuda.empty_cache()
 
 
 if __name__ == '__main__':

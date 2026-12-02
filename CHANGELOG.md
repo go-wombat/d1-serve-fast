@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.8 — 2026-12-02
+
+- Jetson Orin (JetPack 6): `docker/Dockerfile.jetson`, and a start that fits an 8 GB Orin Nano: the weights straight to
+  the GPU (with accelerate, now in both images), their files out of the page cache, the projections fused without a
+  copy, no BF16 picture check before fusing unless the model goes FP8. A thermal 640×512 frame's box: 399 → 295 ms.
+- `--quant int8`: W8A8 on INT8 tensor cores for GPUs without FP8 (Ampere); on the Orin 230 ms a frame, half the
+  language model's memory, the same boxes within 0.022 of the picture.
+- torchao is needed only for FP8 and NVFP4.
+- `bench/gen_boxes.py` (box pictures with the truth), `bench/score.py --boxes`, `bench/compare_boxes.py`.
+
 ## 0.1.7 — 2026-12-02
 
 - Requests as Liquid's API takes them: pictures and clips also as `{"content_type": ..., "base64": ...}`, the path

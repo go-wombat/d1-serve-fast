@@ -30,9 +30,9 @@ How many times faster than [SGLang](docs/design.md#against-sglang) on the same R
 
 | | RTX 4090 |
 | --- | :---: |
-| Short text | **7.6×**<br><sub>36 → 4.7 ms</sub> |
-| Text, 750 words | **2.1×**<br><sub>36 → 18 ms</sub> |
-| 8 texts at once | **3.3×**<br><sub>85 → 26 ms</sub> |
+| Short text | **12×**<br><sub>36 → 3 ms</sub> |
+| Text, 750 words | **2.8×**<br><sub>36 → 13 ms</sub> |
+| 8 texts at once | **4.2×**<br><sub>85 → 20 ms</sub> |
 
 ## Decisions
 

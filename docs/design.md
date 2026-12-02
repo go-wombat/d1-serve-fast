@@ -203,9 +203,13 @@ the matmuls dominate both. Pictures and several questions in one request it does
 
 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) is d1-2B with an audio encoder: the same language model, the
 same picture tower and the same engine files. The server runs it with two changes for its model class: its
-placeholder masks come one kind a call, and its picture features come back as one tensor. Audio requests are not
-taken. On the RTX PRO 2000, against its own engine (BF16, eager), the same protocol
-([results/d1-omni-2b](../results/d1-omni-2b)), server ms:
+placeholder masks come one kind a call, and its picture features come back as one tensor. A clip or a spoken
+question comes as a 16-bit PCM WAV, decoded with Python's `wave` into the waveform d1 takes (it averages channels and
+resamples to 16 kHz, 12.5 audio tokens a second); the waiting queue counts a second of audio as 63 characters of
+text. The audio encoder is compiled as the checkpoint names it (`compiled_parts`), in BF16, and the warm-up sends
+clips of 3 and 20 s alone, beside a text, beside a picture, two in a batch, and a spoken question. On the RTX PRO
+2000, against its own engine (BF16, eager), the same protocol ([results/d1-omni-2b](../results/d1-omni-2b)), server
+ms:
 
 | Request | Its engine | This server |
 | --- | ---: | ---: |
@@ -214,10 +218,20 @@ taken. On the RTX PRO 2000, against its own engine (BF16, eager), the same proto
 | Text, 12,568 tokens | 1,649 | **562** |
 | 8 texts at once (client) | 96 | **35** |
 | Picture, 1920×1080 | 336 | **153** |
+| Clip, 3–5 s | 32 | **16** |
+| Clip, 25–30 s | 58 | **31** |
+| Text with the question spoken | 37.5 | **17** |
 
-From an empty compile cache it answered after 119 s and was warmed up after 574 s; no request compiled after.
+Clips run the engine's pass (no CUDA graph), so their gain is the compile's and FP8's, about 2×. The clips are 62
+synthetic calls and voice notes, half with personal data, in English (six accents), German, French, Spanish, Italian
+and Russian, 3–30 s, spoken by macOS's `say` (`bench/gen_audio.py`); both engines answer all 62 right, and the
+200 texts with the question spoken all 200, as written.
+
+From an empty compile cache it answered after 119 s and was warmed up after 574 s; no request compiled after, nor
+after the audio warm-up when clips came one by one, four at once and as spoken questions.
 Against its own engine the borderline set moves 43 decisions (d1-2B: 28), all where its engine gives 0.495 to
-0.551; the 200 texts none, the long documents 3, the pictures 2.
+0.551; the 200 texts none, the long documents 3, the pictures 2; the 62 clips none, alone and four at once (mean
+change 0.005), the 200 texts with the question spoken none.
 
 ## Settings by GPU
 

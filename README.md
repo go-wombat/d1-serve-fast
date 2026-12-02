@@ -1,11 +1,12 @@
 # d1-serve-fast
 
-A fast HTTP server for [LiquidAI d1-2B](https://huggingface.co/LiquidAI/d1-2B) on one NVIDIA GPU. It loads the
-checkpoint's own `trust_remote_code` model and engine, so prompts, picture processing, the API and the answers stay
-the checkpoint's. It replaces what the profile showed was slow.
+A fast HTTP server for [LiquidAI d1-2B](https://huggingface.co/LiquidAI/d1-2B) and
+[d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) on one NVIDIA GPU. It loads the checkpoint's own
+`trust_remote_code` model and engine, so prompts, picture and audio processing, the API and the answers stay the
+checkpoint's. It replaces what the profile showed was slow.
 
-d1 answers typed questions about a text or a picture in one forward pass (`noul`, `choice`, `score`, span reads),
-with nothing decoded. On an RTX PRO 2000 this server spends 2–8× less time on them than the checkpoint's engine with
+d1 answers typed questions about a text, a picture or, with d1-Omni-2B, an audio clip, in one forward pass (`noul`,
+`choice`, `score`, span reads), with nothing decoded; d1-Omni-2B also takes a question spoken. On an RTX PRO 2000 this server spends 2–8× less time on them than the checkpoint's engine with
 FP8, and its decisions stay about as close to the unquantized model as before.
 
 <picture>
@@ -34,6 +35,17 @@ How many times faster than [SGLang](docs/design.md#against-sglang) on the same R
 | Text, 750 words | **2.8×**<br><sub>36 → 13 ms</sub> |
 | 8 texts at once | **4.2×**<br><sub>85 → 20 ms</sub> |
 
+[d1-Omni-2B](docs/design.md#d1-omni-2b), how many times faster than its own engine on the same card:
+
+| | RTX PRO 2000 |
+| --- | :---: |
+| Short text | **2.6×**<br><sub>18 → 7 ms</sub> |
+| Text, 12,000 words | **2.9×**<br><sub>1,649 → 562 ms</sub> |
+| Picture, 1920×1080 | **2.2×**<br><sub>336 → 153 ms</sub> |
+| Audio clip, 5 s | **2.0×**<br><sub>32 → 16 ms</sub> |
+| Audio clip, 30 s | **1.9×**<br><sub>58 → 31 ms</sub> |
+| Text with the question spoken | **2.2×**<br><sub>37 → 17 ms</sub> |
+
 ## Decisions
 
 Four synthetic sets in English, Dutch, French and Danish, scored for "does this contain personal or sensitive
@@ -49,11 +61,22 @@ data?", compared with the unquantized BF16 model. A flip is a decision on the ot
 Every flip lies where BF16 itself gives 0.45–0.55. The sets, their generators and the scored runs are in
 [data/](data), [bench/](bench) and [results/runs/](results/runs).
 
+d1-Omni-2B against its own engine: 62 spoken clips in six languages, 0 flips (also four at once); the 200 texts with
+the question spoken, 0; the 200 texts, 0; the borderline set, 43, all where its engine gives 0.495–0.551
+([results/d1-omni-2b](results/d1-omni-2b)).
+
 ## Quick start
 
 ```sh
 hf download LiquidAI/d1-2B --local-dir models/d1-2B
 docker compose -f docker/compose.yaml up -d --build
+```
+
+For audio, d1-Omni-2B instead:
+
+```sh
+hf download LiquidAI/d1-Omni-2B --local-dir models/d1-Omni-2B
+D1_MODEL=d1-Omni-2B docker compose -f docker/compose.yaml up -d --build
 ```
 
 The server answers once the CUDA graphs for short texts are captured; the other request shapes then compile in the
@@ -70,14 +93,25 @@ curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -
 #  "runtime_ms": 7, ...}
 ```
 
+A clip with d1-Omni-2B:
+
+```sh
+curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -d '{
+  "audio": ["data:audio/wav;base64,'"$(base64 < call.wav | tr -d '\n')"'"],
+  "questions": {"pii": {"type": "noul", "instructions": "Does the caller give personal data?"}}
+}'
+```
+
 Without Docker: Python 3.12, a CUDA 13 driver, and the packages pinned in [docker/Dockerfile](docker/Dockerfile),
-then `python -m d1_serve_fast --checkpoint models/d1-2B --port 8080 --fast-pictures`.
+then `python -m d1_serve_fast --checkpoint models/d1-2B --port 8080 --fast-pictures` (or `models/d1-Omni-2B`).
 
 ## API
 
 `POST /v1/systemone` takes a named `questions` object, an optional `state` (text or JSON) and at most one picture
-in `images`, as a `data:image/jpeg`, `png` or `webp` base64 URL. Question types and their fields are the
-checkpoint's, see its [model card](https://huggingface.co/LiquidAI/d1-2B). The response adds `runtime_ms`, and the
+in `images`, as a `data:image/jpeg`, `png` or `webp` base64 URL. With d1-Omni-2B it also takes at most one clip in
+`audio`, a `data:audio/wav` base64 URL of 16-bit PCM at any rate, and a question spoken: its `instructions` as
+`{"type": "audio", "audio": "data:audio/wav;base64,..."}`. Question types and their fields are the checkpoint's, see
+its model card ([d1-2B](https://huggingface.co/LiquidAI/d1-2B), [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B)). The response adds `runtime_ms`, and the
 header `X-D1-Batch-Size` tells how many requests ran together. `GET /health` returns the precision and the active
 options. A request too large for the GPU's memory gets `503`.
 
@@ -90,7 +124,7 @@ options. A request too large for the GPU's memory gets `503`.
 | `--batch-wait-ms` | 0 | Time to collect a batch when a request arrives alone |
 | `--max-batch` | 4 | Requests answered in one pass, and packed into one CUDA graph |
 | `--graph-buckets` | [by GPU](docs/design.md#settings-by-gpu) | Token lengths of the CUDA graphs |
-| `--fuse-mlp` | [by GPU](docs/design.md#settings-by-gpu) | The MLP's gate and up projections as one matmul (`--no-fuse-mlp`: two) |
+| `--mlp-halves-above` | [by GPU](docs/design.md#settings-by-gpu) | An MLP input of more tokens runs in two halves; 0 never |
 | `--cpu-threads` | 4 | PyTorch's CPU threads and the picture resize threads |
 | `--quant` | `row` | FP8 scale per `row` or per `tensor`, or `none` for BF16; lowered to what the GPU runs |
 | `--no-graphs`, `--no-warm`, `--compile none` | | Turn off CUDA graphs, the startup warm-up, compilation |
@@ -109,7 +143,8 @@ In short (details, measurements and sources in [docs/design.md](docs/design.md))
   graph, each its own segment.
 - The last two layers run only for the last tokens when only the last token's answer is read.
 - Only the answer options' logits are computed, not the vocabulary's.
-- Pictures go through the vision encoder one at a time, without a CPU–GPU sync mid-forward.
+- Pictures go through the vision encoder one at a time, without a CPU–GPU sync mid-forward; d1-Omni-2B's audio
+  encoder is compiled too, and its clips and spoken questions are warmed up at startup.
 - Fixed on the way: in a batch of different lengths, FP8 turned an all-zero padded row into NaN, which reached the
   real answers.
 
@@ -120,9 +155,8 @@ In short (details, measurements and sources in [docs/design.md](docs/design.md))
   FP8 matmul, and says so at startup. Tested on an H100, an RTX 4090, an A40 and an RTX PRO
   2000 ([Speed](#speed)).
 - About 3 GB of GPU memory at rest, plus room for the longest request or batch.
-- [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B), d1-2B with audio, runs too (`--checkpoint` pointed at it):
-  text and pictures 2.2–3.1× faster than its own engine on the RTX PRO 2000
-  ([measured](docs/design.md#d1-omni-2b)). Audio is not taken yet.
+- d1-Omni-2B: one clip a request, 16-bit PCM WAV (any rate, mono or stereo; other formats converted before). The
+  picture tower and the audio encoder stay BF16.
 - Batches of up to `--max-batch` requests. Graphs serve one-question texts; anything else runs the compiled engine.
 - Waiting requests run shortest first, and a request joins a batch only if it is short or at most twice as long as
   the batch's first, so a long document is not padded together with short texts. A batch that cannot be packed into
@@ -130,5 +164,5 @@ In short (details, measurements and sources in [docs/design.md](docs/design.md))
 
 ## License
 
-The code is under the [Apache License 2.0](LICENSE). The d1-2B checkpoint is not part of this repository; Liquid AI
-licenses it under the LFM Open License v1.0. See [NOTICE](NOTICE).
+The code is under the [Apache License 2.0](LICENSE). The d1-2B and d1-Omni-2B checkpoints are not part of this
+repository; Liquid AI licenses them under the LFM Open License v1.0. See [NOTICE](NOTICE).

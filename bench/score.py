@@ -3,9 +3,12 @@
     python bench/score.py --url http://127.0.0.1:8080 --texts data/texts.json --out runs/mine.texts.json
     python bench/score.py --url ... --texts data/borderline.json --concurrency 4 --out runs/mine.border4.json
     python bench/score.py --url ... --pictures data/pictures --out runs/mine.pictures.json
+    python bench/score.py --url ... --audio runs/audio --out runs/mine.audio.json          (d1-Omni-2B)
+    python bench/score.py --url ... --texts data/texts.json --spoken runs/audio/question.wav --out runs/mine.spoken.json
 
 With --concurrency N, N requests are sent at once, so the server batches them. Pictures also record the input
-tokens and the server's runtime, for bench/compare.py --speed.
+tokens and the server's runtime, for bench/compare.py --speed; so do clips (bench/gen_audio.py). --spoken asks the
+question as a clip instead of in text.
 """
 import argparse
 import base64
@@ -26,6 +29,8 @@ def main():
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--texts", help="a JSON list of {id, text}")
     group.add_argument("--pictures", help="a directory from bench/gen_pictures.py")
+    group.add_argument("--audio", help="a directory from bench/gen_audio.py")
+    ap.add_argument("--spoken", help="the question spoken, a WAV (bench/gen_audio.py writes question.wav)")
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -33,6 +38,12 @@ def main():
 
     if args.texts:
         items = [(i["id"], {"state": i["text"]}, {}) for i in json.load(open(args.texts))]
+    elif args.audio:
+        items = []
+        for i in json.load(open(f"{args.audio}/clips.json")):
+            data = base64.b64encode(open(f"{args.audio}/{i['file']}", "rb").read()).decode()
+            items.append((i["id"], {"audio": ["data:audio/wav;base64," + data]},
+                          {"label": i["label"], "seconds": i["seconds"]}))
     else:
         items = []
         for i in json.load(open(f"{args.pictures}/images.json")):
@@ -42,9 +53,13 @@ def main():
 
     conns = [http.client.HTTPConnection(url.hostname, url.port or 80, timeout=900) for _ in range(args.concurrency)]
     out, sizes = {}, collections.Counter()
+    instructions = QUESTION
+    if args.spoken:
+        instructions = {"type": "audio",
+                        "audio": "data:audio/wav;base64," + base64.b64encode(open(args.spoken, "rb").read()).decode()}
 
     def post(c, item_id, body, extra):
-        body = {"model": "d1-2b", "questions": {"sensitive": {"type": "noul", "instructions": QUESTION}}, **body}
+        body = {"model": "d1-2b", "questions": {"sensitive": {"type": "noul", "instructions": instructions}}, **body}
         t = time.perf_counter()
         conns[c].request("POST", "/v1/systemone", json.dumps(body).encode(), {"Content-Type": "application/json"})
         r = conns[c].getresponse()

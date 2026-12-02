@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir torchao==0.17.0 transformers==5.22.1 huggingface_
 COPY d1_serve_fast /app/d1_serve_fast
 WORKDIR /app
 
-# The checkpoint is mounted at /models/d1-2B; the compile caches persist in /cache across restarts
+# The checkpoint (d1-2B or d1-Omni-2B) is mounted at /models/checkpoint; the compile caches persist in /cache
 ENV HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
     PYTHONUNBUFFERED=1 \
@@ -22,5 +22,5 @@ ENV HF_HUB_OFFLINE=1 \
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40m \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"
-CMD ["python", "-m", "d1_serve_fast", "--checkpoint", "/models/d1-2B", "--host", "0.0.0.0", "--port", "8080", \
+CMD ["python", "-m", "d1_serve_fast", "--checkpoint", "/models/checkpoint", "--host", "0.0.0.0", "--port", "8080", \
      "--fast-pictures"]

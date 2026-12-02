@@ -1,9 +1,10 @@
 d1-serve-fast
 Copyright 2026 Go Wombat
 
-This software runs Liquid AI's d1-2B checkpoint (https://huggingface.co/LiquidAI/d1-2B), including the checkpoint's
-own model and engine code, which the server loads with `trust_remote_code`. The checkpoint is not part of this
-repository; Liquid AI licenses it under the LFM Open License v1.0.
+This software runs Liquid AI's d1-2B and d1-Omni-2B checkpoints (https://huggingface.co/LiquidAI/d1-2B,
+https://huggingface.co/LiquidAI/d1-Omni-2B), including the checkpoints' own model and engine code, which the server
+loads with `trust_remote_code`. The checkpoints are not part of this repository; Liquid AI licenses them under the
+LFM Open License v1.0.
 
 It uses PyTorch, torchvision and torchao (BSD-3-Clause), Triton (MIT), Hugging Face Transformers, Tokenizers and
 huggingface_hub (Apache-2.0), and Pillow (MIT-CMU), each under its own license.

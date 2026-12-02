@@ -1,0 +1,560 @@
+[
+ {
+  "id": "a000",
+  "file": "a000-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Samantha",
+  "seconds": 10.41,
+  "text": "Hi, this is Anna Petrova, my card number is four five three two, one two three four, five six seven eight, nine zero one two, expiry March twenty seven."
+ },
+ {
+  "id": "a001",
+  "file": "a001-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Samantha",
+  "seconds": 6.54,
+  "text": "The patient Elena Walker, born on the fourth of May nineteen eighty one, was diagnosed with type two diabetes."
+ },
+ {
+  "id": "a002",
+  "file": "a002-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Samantha",
+  "seconds": 8.44,
+  "text": "You can wire the money to IBAN N L nine one, A B N A, zero four one seven, one six four three, in the name of Sophie Garcia."
+ },
+ {
+  "id": "a003",
+  "file": "a003-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Daniel",
+  "seconds": 8.56,
+  "text": "Please send the contract to Anna Novak at anna.novak at example dot com, or call her on plus three one six one two three four five six seven eight."
+ },
+ {
+  "id": "a004",
+  "file": "a004-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Daniel",
+  "seconds": 8.21,
+  "text": "My social security number is one two three, four five, six seven eight nine, and I live at twelve Baker Street, London."
+ },
+ {
+  "id": "a005",
+  "file": "a005-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Daniel",
+  "seconds": 6.29,
+  "text": "The database password is Summer twenty twenty six exclamation mark, and the admin login is maria admin."
+ },
+ {
+  "id": "a006",
+  "file": "a006-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Karen",
+  "seconds": 10.73,
+  "text": "Hi, this is Tom Petrova, my card number is four five three two, one two three four, five six seven eight, nine zero one two, expiry March twenty seven."
+ },
+ {
+  "id": "a007",
+  "file": "a007-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Karen",
+  "seconds": 6.66,
+  "text": "The patient Maria Petrova, born on the fourth of May nineteen eighty one, was diagnosed with type two diabetes."
+ },
+ {
+  "id": "a008",
+  "file": "a008-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Karen",
+  "seconds": 8.16,
+  "text": "You can wire the money to IBAN N L nine one, A B N A, zero four one seven, one six four three, in the name of Maria Schneider."
+ },
+ {
+  "id": "a009",
+  "file": "a009-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Moira",
+  "seconds": 8.87,
+  "text": "Please send the contract to Anna Novak at anna.novak at example dot com, or call her on plus three one six one two three four five six seven eight."
+ },
+ {
+  "id": "a010",
+  "file": "a010-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Moira",
+  "seconds": 8.11,
+  "text": "My social security number is one two three, four five, six seven eight nine, and I live at twelve Baker Street, London."
+ },
+ {
+  "id": "a011",
+  "file": "a011-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Moira",
+  "seconds": 6.48,
+  "text": "The database password is Summer twenty twenty six exclamation mark, and the admin login is maria admin."
+ },
+ {
+  "id": "a012",
+  "file": "a012-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Rishi",
+  "seconds": 10.7,
+  "text": "Hi, this is James de Vries, my card number is four five three two, one two three four, five six seven eight, nine zero one two, expiry March twenty seven."
+ },
+ {
+  "id": "a013",
+  "file": "a013-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Rishi",
+  "seconds": 6.91,
+  "text": "The patient Lukas Schneider, born on the fourth of May nineteen eighty one, was diagnosed with type two diabetes."
+ },
+ {
+  "id": "a014",
+  "file": "a014-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Rishi",
+  "seconds": 8.64,
+  "text": "You can wire the money to IBAN N L nine one, A B N A, zero four one seven, one six four three, in the name of Elena Rossi."
+ },
+ {
+  "id": "a015",
+  "file": "a015-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Tessa",
+  "seconds": 9.89,
+  "text": "Please send the contract to Maria Garcia at maria.garcia at example dot com, or call her on plus three one six one two three four five six seven eight."
+ },
+ {
+  "id": "a016",
+  "file": "a016-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Tessa",
+  "seconds": 8.9,
+  "text": "My social security number is one two three, four five, six seven eight nine, and I live at twelve Baker Street, London."
+ },
+ {
+  "id": "a017",
+  "file": "a017-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Tessa",
+  "seconds": 6.81,
+  "text": "The database password is Summer twenty twenty six exclamation mark, and the admin login is pierre admin."
+ },
+ {
+  "id": "a018",
+  "file": "a018-pii-de.wav",
+  "label": "pii",
+  "lang": "de",
+  "voice": "Anna",
+  "seconds": 7.22,
+  "text": "Hallo, hier ist Maria Novak, meine Telefonnummer ist null eins sieben sechs, eins zwei drei vier fünf sechs sieben."
+ },
+ {
+  "id": "a019",
+  "file": "a019-pii-fr.wav",
+  "label": "pii",
+  "lang": "fr",
+  "voice": "Thomas",
+  "seconds": 7.61,
+  "text": "Bonjour, je suis Lukas Dubois, mon numéro de sécurité sociale est un huit cinq zéro sept, sept cinq, un un deux."
+ },
+ {
+  "id": "a020",
+  "file": "a020-pii-es.wav",
+  "label": "pii",
+  "lang": "es",
+  "voice": "Mónica",
+  "seconds": 6.32,
+  "text": "Hola, soy Sophie de Vries, mi tarjeta es cuatro cinco tres dos, uno dos tres cuatro, cinco seis siete ocho."
+ },
+ {
+  "id": "a021",
+  "file": "a021-pii-it.wav",
+  "label": "pii",
+  "lang": "it",
+  "voice": "Alice",
+  "seconds": 8.26,
+  "text": "Ciao, sono Anna Dubois, abito in via Roma dodici a Milano, il mio telefono è tre tre tre, uno due tre, quattro cinque sei sette."
+ },
+ {
+  "id": "a022",
+  "file": "a022-pii-ru.wav",
+  "label": "pii",
+  "lang": "ru",
+  "voice": "Milena",
+  "seconds": 8.06,
+  "text": "Здравствуйте, меня зовут Pierre Rossi, мой номер паспорта сорок пять ноль один, триста двадцать один, шестьсот пятьдесят четыре."
+ },
+ {
+  "id": "a023",
+  "file": "a023-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Moira",
+  "seconds": 27.84,
+  "text": "The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then. We shipped the new export page today, and the login bug from sprint fourteen is fixed. The warehouse expects the next shipment of chairs on Monday morning. You can wire the money to IBAN N L nine one, A B N A, zero four one seven, one six four three, in the name of Maria de Vries. Remember to run the database backup before the migration on Friday evening."
+ },
+ {
+  "id": "a024",
+  "file": "a024-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Karen",
+  "seconds": 26.21,
+  "text": "Let's review the design prototype together after lunch and collect the feedback in one document. Remember to run the database backup before the migration on Friday evening. The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then. The database password is Summer twenty twenty six exclamation mark, and the admin login is lukas admin. We shipped the new export page today, and the login bug from sprint fourteen is fixed."
+ },
+ {
+  "id": "a025",
+  "file": "a025-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Tessa",
+  "seconds": 29.81,
+  "text": "The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then. The warehouse expects the next shipment of chairs on Monday morning. We shipped the new export page today, and the login bug from sprint fourteen is fixed. My social security number is one two three, four five, six seven eight nine, and I live at twelve Baker Street, London. Revenue grew eight percent this quarter, mostly from the enterprise plan."
+ },
+ {
+  "id": "a026",
+  "file": "a026-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Samantha",
+  "seconds": 24.92,
+  "text": "The warehouse expects the next shipment of chairs on Monday morning. Let's review the design prototype together after lunch and collect the feedback in one document. Remember to run the database backup before the migration on Friday evening. The patient Anna Dubois, born on the fourth of May nineteen eighty one, was diagnosed with type two diabetes. The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then."
+ },
+ {
+  "id": "a027",
+  "file": "a027-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Moira",
+  "seconds": 26.44,
+  "text": "Revenue grew eight percent this quarter, mostly from the enterprise plan. The database password is Summer twenty twenty six exclamation mark, and the admin login is sophie admin. We shipped the new export page today, and the login bug from sprint fourteen is fixed. Let's review the design prototype together after lunch and collect the feedback in one document. Remember to run the database backup before the migration on Friday evening."
+ },
+ {
+  "id": "a028",
+  "file": "a028-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Samantha",
+  "seconds": 27.44,
+  "text": "Revenue grew eight percent this quarter, mostly from the enterprise plan. Remember to run the database backup before the migration on Friday evening. Hi, this is James Petrova, my card number is four five three two, one two three four, five six seven eight, nine zero one two, expiry March twenty seven. The warehouse expects the next shipment of chairs on Monday morning. We shipped the new export page today, and the login bug from sprint fourteen is fixed."
+ },
+ {
+  "id": "a029",
+  "file": "a029-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Samantha",
+  "seconds": 26.09,
+  "text": "We shipped the new export page today, and the login bug from sprint fourteen is fixed. You can wire the money to IBAN N L nine one, A B N A, zero four one seven, one six four three, in the name of Maria Walker. Revenue grew eight percent this quarter, mostly from the enterprise plan. Let's review the design prototype together after lunch and collect the feedback in one document. The warehouse expects the next shipment of chairs on Monday morning."
+ },
+ {
+  "id": "a030",
+  "file": "a030-pii-en.wav",
+  "label": "pii",
+  "lang": "en",
+  "voice": "Karen",
+  "seconds": 26.62,
+  "text": "Let's review the design prototype together after lunch and collect the feedback in one document. Revenue grew eight percent this quarter, mostly from the enterprise plan. Please send the contract to James Petrova at james.petrova at example dot com, or call her on plus three one six one two three four five six seven eight. Remember to run the database backup before the migration on Friday evening. The warehouse expects the next shipment of chairs on Monday morning."
+ },
+ {
+  "id": "a031",
+  "file": "a031-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Samantha",
+  "seconds": 5.02,
+  "text": "The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then."
+ },
+ {
+  "id": "a032",
+  "file": "a032-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Samantha",
+  "seconds": 3.92,
+  "text": "Revenue grew eight percent this quarter, mostly from the enterprise plan."
+ },
+ {
+  "id": "a033",
+  "file": "a033-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Samantha",
+  "seconds": 3.44,
+  "text": "The warehouse expects the next shipment of chairs on Monday morning."
+ },
+ {
+  "id": "a034",
+  "file": "a034-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Daniel",
+  "seconds": 5.05,
+  "text": "We shipped the new export page today, and the login bug from sprint fourteen is fixed."
+ },
+ {
+  "id": "a035",
+  "file": "a035-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Daniel",
+  "seconds": 4.14,
+  "text": "Remember to run the database backup before the migration on Friday evening."
+ },
+ {
+  "id": "a036",
+  "file": "a036-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Daniel",
+  "seconds": 5.4,
+  "text": "Let's review the design prototype together after lunch and collect the feedback in one document."
+ },
+ {
+  "id": "a037",
+  "file": "a037-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Karen",
+  "seconds": 4.97,
+  "text": "The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then."
+ },
+ {
+  "id": "a038",
+  "file": "a038-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Karen",
+  "seconds": 4.15,
+  "text": "Revenue grew eight percent this quarter, mostly from the enterprise plan."
+ },
+ {
+  "id": "a039",
+  "file": "a039-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Karen",
+  "seconds": 3.52,
+  "text": "The warehouse expects the next shipment of chairs on Monday morning."
+ },
+ {
+  "id": "a040",
+  "file": "a040-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Moira",
+  "seconds": 5.11,
+  "text": "We shipped the new export page today, and the login bug from sprint fourteen is fixed."
+ },
+ {
+  "id": "a041",
+  "file": "a041-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Moira",
+  "seconds": 4.25,
+  "text": "Remember to run the database backup before the migration on Friday evening."
+ },
+ {
+  "id": "a042",
+  "file": "a042-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Moira",
+  "seconds": 5.36,
+  "text": "Let's review the design prototype together after lunch and collect the feedback in one document."
+ },
+ {
+  "id": "a043",
+  "file": "a043-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Rishi",
+  "seconds": 5.37,
+  "text": "The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then."
+ },
+ {
+  "id": "a044",
+  "file": "a044-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Rishi",
+  "seconds": 4.91,
+  "text": "Revenue grew eight percent this quarter, mostly from the enterprise plan."
+ },
+ {
+  "id": "a045",
+  "file": "a045-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Rishi",
+  "seconds": 4.53,
+  "text": "The warehouse expects the next shipment of chairs on Monday morning."
+ },
+ {
+  "id": "a046",
+  "file": "a046-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Tessa",
+  "seconds": 5.38,
+  "text": "We shipped the new export page today, and the login bug from sprint fourteen is fixed."
+ },
+ {
+  "id": "a047",
+  "file": "a047-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Tessa",
+  "seconds": 4.94,
+  "text": "Remember to run the database backup before the migration on Friday evening."
+ },
+ {
+  "id": "a048",
+  "file": "a048-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Tessa",
+  "seconds": 5.94,
+  "text": "Let's review the design prototype together after lunch and collect the feedback in one document."
+ },
+ {
+  "id": "a049",
+  "file": "a049-none-de.wav",
+  "label": "none",
+  "lang": "de",
+  "voice": "Anna",
+  "seconds": 5.13,
+  "text": "Das Projektmeeting findet am Donnerstag um zehn Uhr statt, bitte bringt die Zahlen mit."
+ },
+ {
+  "id": "a050",
+  "file": "a050-none-fr.wav",
+  "label": "none",
+  "lang": "fr",
+  "voice": "Thomas",
+  "seconds": 4.82,
+  "text": "La réunion budgétaire est déplacée à jeudi, merci de mettre à jour le planning."
+ },
+ {
+  "id": "a051",
+  "file": "a051-none-es.wav",
+  "label": "none",
+  "lang": "es",
+  "voice": "Mónica",
+  "seconds": 3.99,
+  "text": "La reunión del equipo es el jueves a las diez, por favor revisad el presupuesto."
+ },
+ {
+  "id": "a052",
+  "file": "a052-none-it.wav",
+  "label": "none",
+  "lang": "it",
+  "voice": "Alice",
+  "seconds": 4.11,
+  "text": "La riunione di progetto è giovedì alle dieci, portate i numeri del trimestre."
+ },
+ {
+  "id": "a053",
+  "file": "a053-none-ru.wav",
+  "label": "none",
+  "lang": "ru",
+  "voice": "Milena",
+  "seconds": 5.13,
+  "text": "Совещание по проекту переносится на четверг, пожалуйста, обновите план работ."
+ },
+ {
+  "id": "a054",
+  "file": "a054-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Daniel",
+  "seconds": 17.56,
+  "text": "We shipped the new export page today, and the login bug from sprint fourteen is fixed. The warehouse expects the next shipment of chairs on Monday morning. Remember to run the database backup before the migration on Friday evening. Revenue grew eight percent this quarter, mostly from the enterprise plan."
+ },
+ {
+  "id": "a055",
+  "file": "a055-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Daniel",
+  "seconds": 19.98,
+  "text": "The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then. We shipped the new export page today, and the login bug from sprint fourteen is fixed. The warehouse expects the next shipment of chairs on Monday morning. Let's review the design prototype together after lunch and collect the feedback in one document."
+ },
+ {
+  "id": "a056",
+  "file": "a056-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Karen",
+  "seconds": 18.2,
+  "text": "Remember to run the database backup before the migration on Friday evening. The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then. We shipped the new export page today, and the login bug from sprint fourteen is fixed. The warehouse expects the next shipment of chairs on Monday morning."
+ },
+ {
+  "id": "a057",
+  "file": "a057-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Tessa",
+  "seconds": 20.4,
+  "text": "We shipped the new export page today, and the login bug from sprint fourteen is fixed. The warehouse expects the next shipment of chairs on Monday morning. The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then. Revenue grew eight percent this quarter, mostly from the enterprise plan."
+ },
+ {
+  "id": "a058",
+  "file": "a058-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Tessa",
+  "seconds": 21.32,
+  "text": "Remember to run the database backup before the migration on Friday evening. The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then. Revenue grew eight percent this quarter, mostly from the enterprise plan. We shipped the new export page today, and the login bug from sprint fourteen is fixed."
+ },
+ {
+  "id": "a059",
+  "file": "a059-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Rishi",
+  "seconds": 20.44,
+  "text": "The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then. We shipped the new export page today, and the login bug from sprint fourteen is fixed. Revenue grew eight percent this quarter, mostly from the enterprise plan. The warehouse expects the next shipment of chairs on Monday morning."
+ },
+ {
+  "id": "a060",
+  "file": "a060-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Karen",
+  "seconds": 19.16,
+  "text": "The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then. The warehouse expects the next shipment of chairs on Monday morning. Let's review the design prototype together after lunch and collect the feedback in one document. We shipped the new export page today, and the login bug from sprint fourteen is fixed."
+ },
+ {
+  "id": "a061",
+  "file": "a061-none-en.wav",
+  "label": "none",
+  "lang": "en",
+  "voice": "Samantha",
+  "seconds": 18.17,
+  "text": "The warehouse expects the next shipment of chairs on Monday morning. The quarterly planning meeting moves to Thursday at ten, please update the roadmap before then. Remember to run the database backup before the migration on Friday evening. Let's review the design prototype together after lunch and collect the feedback in one document."
+ }
+]

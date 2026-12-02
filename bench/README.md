@@ -10,8 +10,9 @@ running server.
 | `select_borderline.py CANDIDATES SCORED OUT` | keep the candidates a scored run puts between 0.1 and 0.9 (`data/borderline.json`) |
 | `gen_long.py data/borderline.json OUT.json` | 120 documents of 600–6,000 tokens around borderline sentences |
 | `gen_pictures.py OUT_DIR [FONT_DIR]` | 88 pictures: documents, screens, charts, notes, at 512×384 to 2400×1600 |
-| `score.py --url --texts/--pictures [--concurrency N] --out` | P(yes) per item from a server |
-| `compare.py REFERENCE NAME=RUN...` | changes and flips against a reference run; `--speed` for picture times |
+| `gen_audio.py OUT_DIR` | 62 spoken clips of 3–30 s in six languages and the question spoken, for d1-Omni-2B (macOS's `say`) |
+| `score.py --url --texts/--pictures/--audio [--spoken WAV] [--concurrency N] --out` | P(yes) per item from a server |
+| `compare.py REFERENCE NAME=RUN...` | changes and flips against a reference run; `--speed` for picture and clip times |
 | `speed.py --url --out` | server time by text length, and bursts of 2, 4 and 8 requests |
 | `stress.py URL ROUNDS PICTURE_DIR` | random mixes of pictures and texts at once; flags slow or failed rounds |
 | `profile_requests.py OUT [--pictures DIR] -- server args` | where each kind of request spends its time, in-process |

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.6 — 2026-12-02
+
+- d1-Omni-2B takes audio: one clip in `audio` and spoken questions (`instructions` as a clip), 16-bit PCM WAV at any
+  rate. On the RTX PRO 2000 a clip runs about 2× faster than with its own engine (5 s: 32 → 16 ms), a text with the
+  question spoken 2.2×; no decision moved on 62 spoken clips or on 200 texts with the question spoken. The warm-up
+  covers clips and spoken questions.
+- Docker picks the checkpoint with `D1_MODEL` (`d1-2B` by default): it is mounted at `/models/checkpoint`.
+- `bench/gen_audio.py` (spoken clips, on a Mac), `bench/score.py --audio` and `--spoken`, `bench/compare.py --speed`
+  by clip length.
+- The README named the option `--fuse-mlp`, which 0.1.4 does not have; it is `--mlp-halves-above`.
+
 ## 0.1.5 — 2026-12-02
 
 - d1-Omni-2B (d1-2B with audio) runs with `--checkpoint`: text and pictures, 2.2–3.1× faster than its own engine on

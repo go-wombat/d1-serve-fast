@@ -3,11 +3,11 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    image: d1-serve-fast:0.1.5
+    image: d1-serve-fast:0.1.6
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ../models/d1-2B:/models/d1-2B:ro
+      - ../models/${D1_MODEL:-d1-2B}:/models/checkpoint:ro  # D1_MODEL=d1-Omni-2B for audio
       - d1-cache:/cache
     deploy:
       resources:

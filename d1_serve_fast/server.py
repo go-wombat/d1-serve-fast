@@ -14,6 +14,7 @@ Request images are decoded in memory; no request payloads are saved or logged.
 """
 import argparse
 import base64
+import binascii
 from concurrent.futures import Future, ThreadPoolExecutor
 import gc
 import heapq
@@ -28,6 +29,7 @@ import sys
 import threading
 import time
 import types
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
@@ -81,6 +83,36 @@ def warm_picture(width: int, height: int):
     for y in range(10, height, 40):
         draw.text((10, y), warm_text(12), fill='black')
     return image
+
+
+def warm_clip(seconds: float, rate: int = 16000) -> dict:
+    """A clip for the warm-up: a rising tone with noise, as d1 takes a decoded clip."""
+    import numpy as np
+    t = np.arange(int(seconds * rate), dtype=np.float32) / rate
+    wave_ = 0.3 * np.sin(2 * np.pi * (200 + 300 * t / seconds) * t) + 0.05 * np.random.default_rng(0).standard_normal(len(t))
+    return {'type': 'audio', 'audio': wave_.astype(np.float32), 'sampling_rate': rate}
+
+
+AUDIO_URLS = ('data:audio/wav;base64,', 'data:audio/x-wav;base64,', 'data:audio/wave;base64,')
+
+
+def decode_wav(uri) -> dict:
+    """A data URL's 16-bit PCM WAV as d1 takes a clip: its samples by channel, as floats, and its rate (d1 averages
+    the channels and resamples to 16 kHz)."""
+    import numpy as np
+    if not isinstance(uri, str) or not uri.startswith(AUDIO_URLS):
+        raise ValueError('Audio must be an embedded WAV (data:audio/wav;base64,...)')
+    try:
+        with wave.open(io.BytesIO(base64.b64decode(uri.split(',', 1)[1], validate=True)), 'rb') as f:
+            if f.getsampwidth() != 2 or f.getcomptype() != 'NONE':
+                raise ValueError('Audio must be 16-bit PCM WAV')
+            frames = np.frombuffer(f.readframes(f.getnframes()), dtype='<i2').reshape(-1, f.getnchannels())
+            rate = f.getframerate()
+    except (wave.Error, EOFError, binascii.Error) as exc:
+        raise ValueError(f'Invalid WAV: {exc}') from None
+    if not len(frames):
+        raise ValueError('Empty audio clip')
+    return {'type': 'audio', 'audio': frames.astype(np.float32) / 32768, 'sampling_rate': rate}
 
 
 # Settings measured on each GPU (results/gpus.md), by the GPU's exact name; any other GPU takes DEFAULTS, and a flag
@@ -356,15 +388,30 @@ def main():
                            compile=args.compile != 'none')
         graphs.install()
 
+    has_audio = hasattr(model.model, 'audio_encoder')  # d1-Omni-2B
+
     def prepare_d1_request(request):
-        images = []
+        media = []
         for uri in request.get('images', []):
             raw = base64.b64decode(uri.split(',', 1)[1], validate=True)
             with Image.open(io.BytesIO(raw)) as image:
                 if image.getexif().get(0x0112, 1) != 1:  # a photo taken turned: upright, as it is seen
                     image = ImageOps.exif_transpose(image)
-                images.append(image.convert('RGB'))
-        return request.get('state'), request['questions'], images
+                media.append(image.convert('RGB'))
+        clips = request.get('audio', [])
+        spoken = [name for name, q in request['questions'].items()
+                  if isinstance(q, dict) and isinstance(q.get('instructions'), dict)]
+        if (clips or spoken) and not has_audio:
+            raise ValueError('This model takes no audio')
+        if not isinstance(clips, list) or len(clips) > 1:
+            raise ValueError('Expected one audio clip at most')
+        media += [decode_wav(uri) for uri in clips]
+        questions = dict(request['questions'])
+        for name in spoken:  # a spoken question: its instructions a clip, {"type": "audio", "audio": "data:audio/wav..."}
+            if questions[name]['instructions'].get('type') != 'audio':
+                raise ValueError('Spoken instructions must be {"type": "audio", "audio": "data:audio/wav;base64,..."}')
+            questions[name] = {**questions[name], 'instructions': decode_wav(questions[name]['instructions'].get('audio'))}
+        return request.get('state'), questions, media
 
     def warm_steps():
         """Every kind of request once, so that none compiles when it arrives (a compile during a request held a batch
@@ -387,6 +434,15 @@ def main():
                 batch([(warm_text(words + 37 * i), WARM_QUESTION) for i in range(size)])
                 batch([(warm_text(words), WARM_QUESTION)] * size)
         pictures = [warm_picture(w, h) for w, h in WARM_PICTURES]
+        if has_audio:  # clips: alone at two lengths, beside a text, by a picture, two in a batch; a spoken question
+            clips = [warm_clip(3), warm_clip(20)]
+            for clip in clips:
+                one(None, [clip])
+            one(warm_text(60), [clips[0]])
+            batch([(warm_text(60), WARM_QUESTION, [clips[0]]), (None, WARM_QUESTION, [clips[1]])])
+            batch([(None, WARM_QUESTION, [clips[0]])] * 2)
+            batch([(None, WARM_QUESTION, [pictures[0]]), (None, WARM_QUESTION, [clips[0]])])
+            steps.append(lambda: model.system_one(warm_text(60), {'q': {'type': 'noul', 'instructions': clips[0]}}))
         if args.mlp_halves_above:  # the MLP's halves are a branch of their own: a long text alone, in batches, by a
             words = args.mlp_halves_above * 11 // 10  # picture (about 1.05 tokens a word)
             one(warm_text(words))
@@ -463,9 +519,11 @@ def main():
     waiting, arrived, order = [], threading.Condition(), itertools.count()
     batch_wait = args.batch_wait_ms / 1000
 
-    def size(inputs):
-        state, _, images = inputs
-        return len(state if isinstance(state, str) else json.dumps(state)) + 8000 * len(images)
+    def size(inputs):  # in characters of text: a picture as 8,000, a clip (12.5 tokens a second) as 63 a second
+        state, _, media = inputs
+        clips = [m for m in media if isinstance(m, dict)]
+        return (len(state if isinstance(state, str) else json.dumps(state)) + 8000 * (len(media) - len(clips))
+                + sum(63 * len(m['audio']) // m['sampling_rate'] for m in clips))
 
     def take(timeout=None, longest=None):
         with arrived:

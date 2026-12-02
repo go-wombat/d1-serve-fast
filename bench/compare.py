@@ -5,7 +5,8 @@
     python bench/compare.py --speed old=results/runs/original.pictures.json new=results/runs/d1-serve-fast.pictures.json
 
 Decisions: the mean and largest change of P(yes) against the reference, and the items on the other side of 0.5
-("flips"), with the reference's P(yes) for each. --speed: the median server runtime per picture size.
+("flips"), with the reference's P(yes) for each. --speed: the median server runtime per picture size, or per clip
+length in 5-second steps.
 """
 import argparse
 import collections
@@ -32,12 +33,14 @@ def speed(runs):
     for name, path in runs:
         by = collections.defaultdict(list)
         for v in list(json.load(open(path)).values())[1:]:  # the first request may include a warm-up
-            by[tuple(v["size"])].append(v["runtime_ms"])
+            # a picture by its size, a clip by its length in 5-second steps
+            by[tuple(v["size"]) if "size" in v else (int(v["seconds"] // 5 * 5), 0)].append(v["runtime_ms"])
         table[name] = {s: sorted(t)[len(t) // 2] for s, t in by.items()}
         sizes |= set(by)
-    print(f"{'picture':<12}" + "".join(f"{n:>14}" for n, _ in runs))
-    for s in sorted(sizes, key=lambda s: s[0] * s[1]):
-        print(f"{s[0]}x{s[1]:<7}" + "".join(f"{table[n].get(s, float('nan')):>11} ms" for n, _ in runs))
+    label = lambda s: f"{s[0]}x{s[1]}" if s[1] else f"{s[0]}-{s[0] + 5} s"
+    print(f"{'input':<12}" + "".join(f"{n:>14}" for n, _ in runs))
+    for s in sorted(sizes, key=lambda s: s[0] * (s[1] or 1)):
+        print(f"{label(s):<12}" + "".join(f"{table[n].get(s, float('nan')):>11} ms" for n, _ in runs))
 
 
 def main():

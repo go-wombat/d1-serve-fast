@@ -151,6 +151,28 @@ and the same server sent the set four at once twice by 7, as different requests 
 exactly). The largest change on a picture is on the H100: 0.13, one picture of a configuration with secrets from
 0.40 to above 0.5.
 
+## Against SGLang
+
+d1's language model is LFM3, which SGLang serves (the build at commit 47361c5). On one RTX 4090 pod, SGLang ran
+d1's language weights as `Lfm3ForCausalLM` with FP8 (`--quantization fp8`), one output token with the two option
+tokens' logprobs, the lengths and bursts of `bench/speed.py` (`bench/sglang_speed.py`), against this server's
+defaults. Client ms ([results/sglang-rtx-4090](../results/sglang-rtx-4090)):
+
+| Tokens | This server | SGLang FP8 | SGLang BF16 |
+| ---: | ---: | ---: | ---: |
+| 54 | **4.7** | 36 | 29 |
+| 411 | **10** | 36 | 30 |
+| 829 | **18** | 36 | 33 |
+| 1,609 | **29** | 40 | 47 |
+| 3,187 | **52** | 57 | 80 |
+| 6,309 | **106** | 108 | 153 |
+| 12,568 | **225** | 239 | 317 |
+| 8 texts at once | **26** | 85 | 71 |
+
+SGLang turns its prefill CUDA graphs off for LFM3 ("some layers do not apply Standard GQA"), so every pass launches
+its kernels from Python: 33 ms for 54 tokens in its own one-batch benchmark, without the HTTP server. On long texts
+the matmuls dominate both. Pictures and several questions in one request it does not serve for d1.
+
 ## Tested and left off
 
 | Change | Speed | Why it is off |

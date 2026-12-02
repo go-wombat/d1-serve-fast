@@ -1,0 +1,5 @@
+sglang.benchmark.one_batch, FP8, batch 1, prefill latency without the HTTP server
+54 tokens: 32.9 ms
+829 tokens: 44.5 ms
+3,187 tokens: 57.3 ms
+12,568 tokens: 247.5 ms

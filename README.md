@@ -26,6 +26,14 @@ How many times faster than the checkpoint's own engine on the same card:
 
 On the RTX PRO 2000 against the engine with FP8, as in the chart. All runs: [results/gpus.md](results/gpus.md).
 
+How many times faster than [SGLang](docs/design.md#against-sglang) on the same RTX 4090, with the same weights:
+
+| | RTX 4090 |
+| --- | :---: |
+| Short text | **7.6×**<br><sub>36 → 4.7 ms</sub> |
+| Text, 750 words | **2.1×**<br><sub>36 → 18 ms</sub> |
+| 8 texts at once | **3.3×**<br><sub>85 → 26 ms</sub> |
+
 ## Decisions
 
 Four synthetic sets in English, Dutch, French and Danish, scored for "does this contain personal or sensitive

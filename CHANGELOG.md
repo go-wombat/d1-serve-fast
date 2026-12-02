@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7 — 2026-12-02
+
+- Requests as Liquid's API takes them: pictures and clips also as `{"content_type": ..., "base64": ...}`, the path
+  `/decisions/v1/systemone` beside `/v1/systemone`, WAV of 8, 16, 24 or 32-bit PCM or float samples, and its error
+  text for audio a model does not take. The same clip in every one of these forms gets the same answer.
+
 ## 0.1.6 — 2026-12-02
 
 - d1-Omni-2B takes audio: one clip in `audio` and spoken questions (`instructions` as a clip), 16-bit PCM WAV at any

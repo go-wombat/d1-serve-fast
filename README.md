@@ -107,10 +107,13 @@ then `python -m d1_serve_fast --checkpoint models/d1-2B --port 8080 --fast-pictu
 
 ## API
 
-`POST /v1/systemone` takes a named `questions` object, an optional `state` (text or JSON) and at most one picture
-in `images`, as a `data:image/jpeg`, `png` or `webp` base64 URL. With d1-Omni-2B it also takes at most one clip in
-`audio`, a `data:audio/wav` base64 URL of 16-bit PCM at any rate, and a question spoken: its `instructions` as
-`{"type": "audio", "audio": "data:audio/wav;base64,..."}`. Question types and their fields are the checkpoint's, see
+`POST /v1/systemone`, or `/decisions/v1/systemone` as in [Liquid's API](https://docs.liquid.ai/lfm/models/d1), takes
+a named `questions` object, an optional `state` (text or JSON) and at most one picture in `images`, JPEG, PNG or WebP,
+as a base64 data URL (`"data:image/jpeg;base64,..."`) or `{"content_type": "image/jpeg", "base64": "..."}`. With
+d1-Omni-2B it also takes at most one clip in `audio`, a WAV (PCM of 8 to 32 bits or float, any rate, mono or
+stereo) in the same two forms, and, beyond Liquid's API, a question spoken: its `instructions` as
+`{"type": "audio", "audio": <a clip as in audio>}`. Liquid's API takes up to 8 pictures and 8 clips, and MP3, FLAC
+and OGG too; this server does not yet. Question types and their fields are the checkpoint's, see
 its model card ([d1-2B](https://huggingface.co/LiquidAI/d1-2B), [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B)). The response adds `runtime_ms`, and the
 header `X-D1-Batch-Size` tells how many requests ran together. `GET /health` returns the precision and the active
 options. A request too large for the GPU's memory gets `503`.
@@ -155,8 +158,8 @@ In short (details, measurements and sources in [docs/design.md](docs/design.md))
   FP8 matmul, and says so at startup. Tested on an H100, an RTX 4090, an A40 and an RTX PRO
   2000 ([Speed](#speed)).
 - About 3 GB of GPU memory at rest, plus room for the longest request or batch.
-- d1-Omni-2B: one clip a request, 16-bit PCM WAV (any rate, mono or stereo; other formats converted before). The
-  picture tower and the audio encoder stay BF16.
+- d1-Omni-2B: one clip a request, WAV only (MP3, FLAC or OGG converted before). The picture tower and the audio
+  encoder stay BF16.
 - Batches of up to `--max-batch` requests. Graphs serve one-question texts; anything else runs the compiled engine.
 - Waiting requests run shortest first, and a request joins a batch only if it is short or at most twice as long as
   the batch's first, so a long document is not padded together with short texts. A batch that cannot be packed into

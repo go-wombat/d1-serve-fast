@@ -29,7 +29,6 @@ import sys
 import threading
 import time
 import types
-import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socketserver
 
@@ -93,26 +92,64 @@ def warm_clip(seconds: float, rate: int = 16000) -> dict:
     return {'type': 'audio', 'audio': wave_.astype(np.float32), 'sampling_rate': rate}
 
 
-AUDIO_URLS = ('data:audio/wav;base64,', 'data:audio/x-wav;base64,', 'data:audio/wave;base64,')
+IMAGE_TYPES = ('image/jpeg', 'image/png', 'image/webp')
+AUDIO_TYPES = ('audio/wav', 'audio/x-wav', 'audio/wave')
 
 
-def decode_wav(uri) -> dict:
-    """A data URL's 16-bit PCM WAV as d1 takes a clip: its samples by channel, as floats, and its rate (d1 averages
-    the channels and resamples to 16 kHz)."""
-    import numpy as np
-    if not isinstance(uri, str) or not uri.startswith(AUDIO_URLS):
-        raise ValueError('Audio must be an embedded WAV (data:audio/wav;base64,...)')
+def media_bytes(item, kinds: tuple, what: str) -> bytes:
+    """An embedded picture or clip as Liquid's API takes it: a data URL ("data:image/jpeg;base64,...") or
+    {"content_type": "image/jpeg", "base64": "..."}; its bytes."""
+    if isinstance(item, str) and item.startswith('data:') and ';base64,' in item:
+        kind, data = item[5:].split(';base64,', 1)
+    elif isinstance(item, dict) and isinstance(item.get('content_type'), str) and isinstance(item.get('base64'), str):
+        kind, data = item['content_type'], item['base64']
+    else:
+        raise ValueError(f'{what} must be a base64 data URL or {{"content_type": ..., "base64": ...}}')
+    if kind not in kinds:
+        raise ValueError(f'{what}: {kind} is not supported, only {", ".join(kinds)}')
     try:
-        with wave.open(io.BytesIO(base64.b64decode(uri.split(',', 1)[1], validate=True)), 'rb') as f:
-            if f.getsampwidth() != 2 or f.getcomptype() != 'NONE':
-                raise ValueError('Audio must be 16-bit PCM WAV')
-            frames = np.frombuffer(f.readframes(f.getnframes()), dtype='<i2').reshape(-1, f.getnchannels())
-            rate = f.getframerate()
-    except (wave.Error, EOFError, binascii.Error) as exc:
-        raise ValueError(f'Invalid WAV: {exc}') from None
-    if not len(frames):
-        raise ValueError('Empty audio clip')
-    return {'type': 'audio', 'audio': frames.astype(np.float32) / 32768, 'sampling_rate': rate}
+        return base64.b64decode(data, validate=True)
+    except binascii.Error:
+        raise ValueError(f'{what}: invalid base64') from None
+
+
+def decode_wav(raw: bytes) -> dict:
+    """A WAV's samples by channel as floats, and its rate, as d1 takes a clip (it averages the channels and resamples
+    to 16 kHz): PCM of 8, 16, 24 or 32 bits, or float of 32 or 64 (Python's `wave` reads PCM only)."""
+    import numpy as np
+    if len(raw) < 12 or raw[:4] != b'RIFF' or raw[8:12] != b'WAVE':
+        raise ValueError('Invalid WAV')
+    fmt, data, at = None, None, 12
+    while at + 8 <= len(raw):
+        name, size = raw[at:at + 4], int.from_bytes(raw[at + 4:at + 8], 'little')
+        body = raw[at + 8:at + 8 + size]
+        if name == b'fmt ' and len(body) >= 16:
+            fmt = body
+        elif name == b'data':
+            data = body
+        at += 8 + size + size % 2
+    if fmt is None or data is None:
+        raise ValueError('Invalid WAV: no fmt or data chunk')
+    code, channels, rate = (int.from_bytes(fmt[i:j], 'little') for i, j in ((0, 2), (2, 4), (4, 8)))
+    bits = int.from_bytes(fmt[14:16], 'little')
+    if code == 0xFFFE and len(fmt) >= 26:  # WAVE_FORMAT_EXTENSIBLE: the format code leads its subformat
+        code = int.from_bytes(fmt[24:26], 'little')
+    width = bits // 8
+    if not channels or not rate or not width or len(data) < channels * width:
+        raise ValueError('Invalid WAV: empty or malformed')
+    data = data[:len(data) // (channels * width) * channels * width]
+    if code == 3 and bits in (32, 64):
+        wave_ = np.frombuffer(data, dtype=f'<f{width}').astype(np.float32)
+    elif code == 1 and bits == 8:
+        wave_ = (np.frombuffer(data, dtype=np.uint8).astype(np.float32) - 128) / 128
+    elif code == 1 and bits == 24:
+        b = np.frombuffer(data, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+        wave_ = ((b[:, 0] | b[:, 1] << 8 | b[:, 2] << 16) << 8 >> 8).astype(np.float32) / 2 ** 23
+    elif code == 1 and bits in (16, 32):
+        wave_ = np.frombuffer(data, dtype=f'<i{width}').astype(np.float32) / 2 ** (bits - 1)
+    else:
+        raise ValueError(f'WAV format {code} with {bits}-bit samples is not supported, only PCM or float')
+    return {'type': 'audio', 'audio': wave_.reshape(-1, channels), 'sampling_rate': rate}
 
 
 # Settings measured on each GPU (results/gpus.md), by the GPU's exact name; any other GPU takes DEFAULTS, and a flag
@@ -392,8 +429,8 @@ def main():
 
     def prepare_d1_request(request):
         media = []
-        for uri in request.get('images', []):
-            raw = base64.b64decode(uri.split(',', 1)[1], validate=True)
+        for item in request.get('images', []):
+            raw = media_bytes(item, IMAGE_TYPES, 'An image')
             with Image.open(io.BytesIO(raw)) as image:
                 if image.getexif().get(0x0112, 1) != 1:  # a photo taken turned: upright, as it is seen
                     image = ImageOps.exif_transpose(image)
@@ -402,15 +439,16 @@ def main():
         spoken = [name for name, q in request['questions'].items()
                   if isinstance(q, dict) and isinstance(q.get('instructions'), dict)]
         if (clips or spoken) and not has_audio:
-            raise ValueError('This model takes no audio')
+            raise ValueError('Audio input is not available for this model')
         if not isinstance(clips, list) or len(clips) > 1:
             raise ValueError('Expected one audio clip at most')
-        media += [decode_wav(uri) for uri in clips]
+        media += [decode_wav(media_bytes(item, AUDIO_TYPES, 'Audio')) for item in clips]
         questions = dict(request['questions'])
-        for name in spoken:  # a spoken question: its instructions a clip, {"type": "audio", "audio": "data:audio/wav..."}
+        for name in spoken:  # a spoken question (beyond Liquid's API): its instructions {"type": "audio", "audio": clip}
             if questions[name]['instructions'].get('type') != 'audio':
-                raise ValueError('Spoken instructions must be {"type": "audio", "audio": "data:audio/wav;base64,..."}')
-            questions[name] = {**questions[name], 'instructions': decode_wav(questions[name]['instructions'].get('audio'))}
+                raise ValueError('Spoken instructions must be {"type": "audio", "audio": <a clip as in "audio">}')
+            clip = media_bytes(questions[name]['instructions'].get('audio'), AUDIO_TYPES, 'Spoken instructions')
+            questions[name] = {**questions[name], 'instructions': decode_wav(clip)}
         return request.get('state'), questions, media
 
     def warm_steps():
@@ -649,7 +687,7 @@ def main():
                 self.respond(404, {'error': 'Not found'})
 
         def do_POST(self):
-            if self.path != '/v1/systemone':
+            if self.path not in ('/v1/systemone', '/decisions/v1/systemone'):  # this server's, Liquid's API's
                 self.close_connection = True
                 self.respond(404, {'error': 'Not found'})
                 return
@@ -671,9 +709,6 @@ def main():
                 images = request.get('images', [])
                 if not isinstance(images, list) or len(images) > 1:
                     raise ValueError('Expected one image at most')
-                if any(not isinstance(image, str) or not image.startswith(('data:image/jpeg;base64,',
-                        'data:image/png;base64,', 'data:image/webp;base64,')) for image in images):
-                    raise ValueError('Images must be embedded JPEG, PNG or WebP')
                 response, runtime_ms, batch_size = submit_d1_request(request)
                 response.update(runtime_ms=runtime_ms, precision=precision, quantization_recipe=recipe)
                 self.respond(200, response, batch_size)

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5 — 2026-12-02
+
+- d1-Omni-2B (d1-2B with audio) runs with `--checkpoint`: text and pictures, 2.2–3.1× faster than its own engine on
+  the RTX PRO 2000. Audio is not taken yet.
+
 ## 0.1.4 — 2026-12-02
 
 - On the RTX PRO 2000, an MLP input of more than 8,192 tokens runs in two halves: torch's FP8 matmul for the gate

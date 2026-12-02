@@ -120,6 +120,9 @@ In short (details, measurements and sources in [docs/design.md](docs/design.md))
   FP8 matmul, and says so at startup. Tested on an H100, an RTX 4090, an A40 and an RTX PRO
   2000 ([Speed](#speed)).
 - About 3 GB of GPU memory at rest, plus room for the longest request or batch.
+- [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B), d1-2B with audio, runs too (`--checkpoint` pointed at it):
+  text and pictures 2.2–3.1× faster than its own engine on the RTX PRO 2000
+  ([measured](docs/design.md#d1-omni-2b)). Audio is not taken yet.
 - Batches of up to `--max-batch` requests. Graphs serve one-question texts; anything else runs the compiled engine.
 - Waiting requests run shortest first, and a request joins a batch only if it is short or at most twice as long as
   the batch's first, so a long document is not padded together with short texts. A batch that cannot be packed into

@@ -17,6 +17,7 @@ import base64
 from concurrent.futures import Future, ThreadPoolExecutor
 import gc
 import heapq
+import inspect
 import itertools
 import hashlib
 import io
@@ -298,6 +299,8 @@ def main():
             return batched_features(pixel_values, image_grid_thw, **kwargs)
         sizes = image_grid_thw.prod(-1).tolist()
         outs = [batched_features(pv, grid[None], **kwargs) for pv, grid in zip(pixel_values.split(sizes), image_grid_thw)]
+        if isinstance(outs[0], torch.Tensor):  # d1-Omni-2B: the projected features themselves
+            return torch.cat(outs)
         joined = outs[0]
         joined.last_hidden_state = torch.cat([o.last_hidden_state for o in outs])
         joined.pooler_output = tuple(f for o in outs for f in o.pooler_output)
@@ -316,6 +319,12 @@ def main():
             return placeholder_mask(input_ids, inputs_embeds, image_features, video_features)
         return tuple((input_ids == token).unsqueeze(-1).to(inputs_embeds.device)
                      for token in (vl.config.image_token_id, vl.config.video_token_id))
+
+    if 'token_id' in inspect.signature(placeholder_mask).parameters:  # d1-Omni-2B: one kind of placeholder a call
+        def get_placeholder_mask(input_ids, inputs_embeds, token_id, num_features):
+            if input_ids is None:
+                return placeholder_mask(input_ids, inputs_embeds, token_id, num_features)
+            return (input_ids == token_id).unsqueeze(-1).to(inputs_embeds.device)
 
     vl.get_placeholder_mask = get_placeholder_mask
     if args.fast_pictures:

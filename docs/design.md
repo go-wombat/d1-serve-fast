@@ -199,6 +199,26 @@ SGLang turns its prefill CUDA graphs off for LFM3 ("some layers do not apply Sta
 its kernels from Python: 33 ms for 54 tokens in its own one-batch benchmark, without the HTTP server. On long texts
 the matmuls dominate both. Pictures and several questions in one request it does not serve for d1.
 
+## d1-Omni-2B
+
+[d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) is d1-2B with an audio encoder: the same language model, the
+same picture tower and the same engine files. The server runs it with two changes for its model class: its
+placeholder masks come one kind a call, and its picture features come back as one tensor. Audio requests are not
+taken. On the RTX PRO 2000, against its own engine (BF16, eager), the same protocol
+([results/d1-omni-2b](../results/d1-omni-2b)), server ms:
+
+| Request | Its engine | This server |
+| --- | ---: | ---: |
+| Text, 54 tokens | 18 | **7** |
+| Text, 1,609 tokens | 162 | **59** |
+| Text, 12,568 tokens | 1,649 | **562** |
+| 8 texts at once (client) | 96 | **35** |
+| Picture, 1920×1080 | 336 | **153** |
+
+From an empty compile cache it answered after 119 s and was warmed up after 574 s; no request compiled after.
+Against its own engine the borderline set moves 43 decisions (d1-2B: 28), all where its engine gives 0.495 to
+0.551; the 200 texts none, the long documents 3, the pictures 2.
+
 ## Settings by GPU
 
 What differs from GPU to GPU is one table in the server, `GPU_DEFAULTS`, with a row for each GPU it was measured

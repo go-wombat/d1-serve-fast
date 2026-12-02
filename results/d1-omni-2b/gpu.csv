@@ -1,0 +1,2 @@
+name, compute_cap, memory.total [MiB], power.limit [W], clocks.max.sm [MHz], driver_version
+NVIDIA RTX PRO 2000 Blackwell, 12.0, 16311 MiB, 70.00 W, 3090 MHz, 595.71.05

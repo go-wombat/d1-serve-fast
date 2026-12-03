@@ -16,11 +16,52 @@ softmax over the options cancels the vocabulary's log-sum-exp); the engine's own
 from __future__ import annotations
 
 import sys
+from typing import NamedTuple
+
+import numpy as np
 
 TAIL = 8  # tokens the last two layers compute for a lone row answered at its end (the convolution's window is 7)
 # ... and for one whose answers all sit near its end (a box: presence and four edges in its last 9 tokens), so that the
 # convolution sees the 6 tokens before the first of them
 TAIL_NEAR_END = 16
+
+
+class _OptionScores(NamedTuple):
+    logits: object
+    forms: np.ndarray
+
+
+class _PackedInputs:
+    """One reusable CPU allocation and one blocking copy per replay. The worker owns these buffers."""
+
+    def __init__(self, torch, device, length, max_rows, max_slots):
+        # The segment offsets are int32. Put them last so all int64 views stay aligned.
+        size = 8 * (2 * length + max_slots)
+        self.host = torch.empty(size + 4 * (max_rows + 2), dtype=torch.uint8, device='cpu')
+        self.device = torch.empty_like(self.host, device=device)
+        words = self.host.numpy()[:size].view(np.int64)
+        self.ids, self.pos, self.slots = np.split(words, [length, 2 * length])
+        self.ends = self.host.numpy()[size:].view(np.int32)
+        self.sequence = np.arange(length)
+        ids, pos, slots = self.device[:size].view(torch.long).split([length, length, max_slots])
+        self.views = ids[None], self.device[size:].view(torch.int32), pos[None], slots
+
+    def copy(self, rows, at, pad):
+        self.ends.fill(len(self.ids))
+        self.ends[0] = 0
+        start = 0
+        for i, row in enumerate(rows):
+            end = start + len(row)
+            self.ids[start:end] = row
+            self.pos[start:end] = self.sequence[:len(row)]
+            self.ends[i + 1] = end
+            start = end
+        self.ids[start:] = pad
+        self.pos[start:] = self.sequence[:len(self.ids) - start]
+        self.slots.fill(0)
+        for i, (row, position) in enumerate(at):
+            self.slots[i] = self.ends[row] + position
+        self.device.copy_(self.host)
 
 
 class GraphPath:
@@ -59,10 +100,14 @@ class GraphPath:
             self.run = under(getattr(model, 'compile_options', None), torch.compile(self.forward))
         self.graphs: dict = {}
         self.pool = None
+        self.inputs = {}
+        self.old_readouts = self.engine._readouts
+        self.option_table = None
         self.replays = 0
 
     def install(self) -> None:
         self.engine._slot_logits = self._slot_logits
+        self.engine._readouts = self._readouts
         self._install_tail()
 
     def _install_tail(self) -> None:
@@ -182,10 +227,9 @@ class GraphPath:
         torch = self.torch
         if self.pool is None:
             self.pool = torch.cuda.graph_pool_handle()
-        ids = torch.full((1, length), self.pad, dtype=torch.long, device=self.device)
-        cu = torch.tensor([0, length - 1] + [length] * self.max_rows, dtype=torch.int32, device=self.device)
-        pos = torch.arange(length, device=self.device)[None]
-        slots = torch.zeros(self.max_slots, dtype=torch.long, device=self.device)
+        inputs = self.inputs[length] = _PackedInputs(torch, self.device, length, self.max_rows, self.max_slots)
+        inputs.copy([[self.pad] * (length - 1)], [], self.pad)
+        ids, cu, pos, slots = inputs.views
         torch._dynamo.mark_dynamic(ids, 1)
         torch._dynamo.mark_dynamic(pos, 1)
         side = torch.cuda.Stream()
@@ -211,23 +255,9 @@ class GraphPath:
 
     def _packed(self, rows: list[list[int]], at: list[tuple[int, int]]):
         """Rows packed back to back in one replay; `at`: (row, position in the row) of each slot, in order."""
-        torch = self.torch
-        starts, total = [], 0
-        for ids in rows:
-            starts.append(total)
-            total += len(ids)
-        length = self.bucket(total)
-        graph, ids_buf, cu, pos, slots, out = self.graphs.get(length) or self.capture(length)
-        host_ids = torch.full((1, length), self.pad, dtype=torch.long)
-        host_ids[0, :total] = torch.tensor([t for ids in rows for t in ids])
-        host_pos = torch.cat([torch.arange(len(ids)) for ids in rows] + [torch.arange(length - total)])[None]
-        ends = [s + len(ids) for s, ids in zip(starts, rows)]
-        ids_buf.copy_(host_ids)
-        pos.copy_(host_pos)
-        cu.copy_(torch.tensor([0, *ends] + [length] * (self.max_rows + 1 - len(rows)), dtype=torch.int32))
-        where = torch.zeros(self.max_slots, dtype=torch.long)
-        where[:len(at)] = torch.tensor([starts[r] + p for r, p in at])
-        slots.copy_(where)
+        length = self.bucket(sum(map(len, rows)))
+        graph, _, _, _, _, out = self.graphs.get(length) or self.capture(length)
+        self.inputs[length].copy(rows, at, self.pad)
         graph.replay()
         self.replays += 1
         return out[:len(at)].clone()
@@ -252,11 +282,41 @@ class GraphPath:
         logz[:, index] = self.torch.nn.functional.linear(hidden, self.head[index]).float()
         return logz
 
+    def _readouts(self, qs, logz, tempered):
+        if not isinstance(logz, _OptionScores):
+            return self.old_readouts(qs, logz, tempered)
+        # Match the checkpoint's float64 calibration and reduction order.
+        scores = logz.logits.cpu().numpy()[:, logz.forms].max(-1).astype(np.float64)
+        calibration = self.engine.calibration
+        temperatures = [calibration.temperature(q) if t and calibration is not None else 1.0
+                        for q, t in zip(qs, tempered)]
+        scores /= np.asarray(temperatures)[:, None]
+        exps = np.exp(scores - scores.max(-1, keepdims=True))
+        return (exps / exps.sum(-1, keepdims=True)).tolist()
+
+    def _compact(self, hidden, table):
+        # Keep only the most recent small option set. Preserve the original sorted projection order.
+        if self.option_table is not table:
+            ordered = sorted(table[0])
+            index = self.torch.tensor(ordered, dtype=self.torch.long, device=self.device)
+            self.option_weights = self.head[index]
+            self.option_forms = np.searchsorted(ordered, table[2])[table[1]]
+            self.option_table = table
+        logits = self.torch.nn.functional.linear(hidden, self.option_weights).float()
+        return _OptionScores(logits, self.option_forms)
+
     def _slot_logits(self, seqs, batch, slots, pointer):
+        eligible = self._eligible(seqs, batch, slots, pointer)
+        if eligible and slots:
+            tables = [self.prompt.readout_table(self.engine.tokenizer, s[2]) for s in slots]
+            table = tables[0]
+            if len(table[0]) <= 256 and all(t is table for t in tables):
+                hidden = self._packed([seqs[b][2] for b in batch], [(s[0], s[3]) for s in slots])
+                return self._compact(hidden, table), None
         tokens = sorted({t for s in slots if not isinstance(s[2], self.prompt.Position)
                          for t in self.prompt.readout_table(self.engine.tokenizer, s[2])[0]})
         index = self.torch.tensor(tokens, dtype=self.torch.long, device=self.device)
-        if not self._eligible(seqs, batch, slots, pointer):
+        if not eligible:
             # the engine's own pass, its slots projected on the option tokens only (`slots.output_head`)
             head = self.slots.output_head
             self.slots.output_head = lambda model: (lambda x: self._options(x, index))

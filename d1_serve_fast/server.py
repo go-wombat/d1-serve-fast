@@ -8,7 +8,7 @@ NVIDIA GPU.
 - CUDA graphs for one-question text requests, alone or up to four packed into one row (`graphs.GraphPath`); the last
   two layers only for the last tokens when the answer is the last token.
 - Pictures: every shape compiled at startup, prepared on threads and the GPU.
-- No batching wait when a request arrives alone; responses written without Nagle's delay.
+- GPU-specific batch collection window; responses written without Nagle's delay.
 
 Request images are decoded in memory; no request payloads are saved or logged.
 """
@@ -158,11 +158,14 @@ def decode_wav(raw: bytes) -> dict:
 #   graph_max_tokens: the longest lone text that replays a CUDA graph; graph_buckets: the graphs' lengths
 #   mlp_halves_above: an MLP input of more rows (the batch's tokens) runs in two halves (`halve_long_mlps`); 0, never
 SHORT_BUCKETS = '64,128,256,384,512,640,768,896,1024'
-DEFAULTS = {'graph_max_tokens': 512, 'graph_buckets': SHORT_BUCKETS, 'mlp_halves_above': 0}
+DEFAULTS = {'graph_max_tokens': 512, 'graph_buckets': SHORT_BUCKETS, 'mlp_halves_above': 0, 'batch_wait_ms': 0.0}
 GPU_DEFAULTS = {
     # graphs above 512 tokens lose; the MLP's gate/up FP8 matmul drops from 105 to 63-68 TFLOPS from some 12,000
     # rows (torch's CUTLASS configuration for that shape): 12,568 tokens 641 -> 564 ms in halves
-    'NVIDIA RTX PRO 2000 Blackwell': {**DEFAULTS, 'mlp_halves_above': 8192},
+    'NVIDIA RTX PRO 2000 Blackwell': {
+        **DEFAULTS, 'mlp_halves_above': 8192, 'batch_wait_ms': 0.5,
+        'graph_buckets': ','.join(map(str, [*range(48, 513, 16), *range(544, 1025, 32)])),
+    },
     # graphs above 512 tokens gain nothing (0 to 3%) or lose (2 to 7%)
     'NVIDIA GeForce RTX 4090': DEFAULTS,
     'NVIDIA A40': DEFAULTS,
@@ -217,7 +220,7 @@ def main():
     parser.add_argument('--mlp-halves-above', type=int, help='an MLP input of more rows runs in two halves, 0 never; '
                                                              'by GPU')
     parser.add_argument('--graph-max-tokens', type=int, help='longest lone text that replays a graph; by GPU')
-    parser.add_argument('--batch-wait-ms', type=float, default=0.0)
+    parser.add_argument('--batch-wait-ms', type=float, help='maximum batch collection time in milliseconds; by GPU')
     parser.add_argument('--max-batch', type=int, default=4, help='requests answered in one pass, at most')
     parser.add_argument('--graph-buckets', help='token lengths of the CUDA graphs; packed requests use any, a lone '
                                                  'text those below --graph-max-tokens; by GPU')

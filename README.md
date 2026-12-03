@@ -132,7 +132,7 @@ options. A request too large for the GPU's memory gets `503`.
 | --- | --- | --- |
 | `--fast-pictures` | off | Picture downscaling on four threads, the processor's resize and normalization on the GPU |
 | `--graph-max-tokens` | [by GPU](docs/design.md#settings-by-gpu) | Longest lone text that replays a CUDA graph |
-| `--batch-wait-ms` | 0 | Time to collect a batch when a request arrives alone |
+| `--batch-wait-ms` | 0.5 on RTX PRO 2000 Blackwell, 0 elsewhere | Time to collect a batch when a request arrives alone ([measurements](results/rtx2000-short-text.md)) |
 | `--max-batch` | 4 | Requests answered in one pass, and packed into one CUDA graph |
 | `--graph-buckets` | [by GPU](docs/design.md#settings-by-gpu) | Token lengths of the CUDA graphs |
 | `--mlp-halves-above` | [by GPU](docs/design.md#settings-by-gpu) | An MLP input of more tokens runs in two halves; 0 never |

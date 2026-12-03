@@ -220,6 +220,8 @@ def main():
     parser.add_argument('--mlp-halves-above', type=int, help='an MLP input of more rows runs in two halves, 0 never; '
                                                              'by GPU')
     parser.add_argument('--graph-max-tokens', type=int, help='longest lone text that replays a graph; by GPU')
+    parser.add_argument('--adaptive-batching', action='store_true',
+                        help='RTX PRO 2000 only: collect for 0, 0.5 or 1 ms from dequeue based on recent concurrency')
     parser.add_argument('--batch-wait-ms', type=float, help='maximum batch collection time in milliseconds; by GPU')
     parser.add_argument('--max-batch', type=int, default=4, help='requests answered in one pass, at most')
     parser.add_argument('--graph-buckets', help='token lengths of the CUDA graphs; packed requests use any, a lone '
@@ -661,6 +663,11 @@ def main():
             torch.cuda.empty_cache()
             print(f'Warm-up: {time.perf_counter() - started:.1f} s', flush=True)
 
+    from collections import deque
+    recent = deque([1], maxlen=6)
+    active = 0
+    adaptive = args.adaptive_batching and gpu_name == "NVIDIA RTX PRO 2000 Blackwell" and args.max_batch == 4
+
     def batch_worker():
         while True:
             if warmed[0] < len(steps):
@@ -672,6 +679,13 @@ def main():
             first = take()
             batch = [first]
             deadline = first[1] + batch_wait
+            if adaptive:
+                with arrived:
+                    peak = max(recent)
+                # When another request arrived during inference, its original deadline
+                # may have expired. Give the previous client time to submit its next one.
+                wait = 0.0 if peak == 1 or peak > 4 else 0.0005 if peak == 2 else 0.001
+                deadline = time.monotonic() + wait
             while len(batch) < args.max_batch:
                 # what is already waiting joins at once; with a wait, what arrives before the deadline
                 job = take(max(0.0, deadline - time.monotonic()), longest=max(2 * first[0], 3000))
@@ -682,14 +696,25 @@ def main():
 
     def submit_d1_request(request):
         inputs = prepare_d1_request(request)
+        nonlocal active
         future = Future()
         with arrived:
+            if adaptive:
+                active += 1
+                recent.append(active)
             heapq.heappush(waiting, (size(inputs), time.monotonic(), next(order), inputs, future))
             arrived.notify()
-        return future.result()
+        if not adaptive:
+            return future.result()
+        try:
+            return future.result()
+        finally:
+            with arrived:
+                active -= 1
 
     threading.Thread(target=batch_worker, name='d1-batch', daemon=True).start()
-    print(f'd1 batching: up to {args.max_batch} requests, up to {args.batch_wait_ms:g} ms to collect', flush=True)
+    wait_label = 'adaptive, up to 1 ms after dequeue' if adaptive else f'up to {args.batch_wait_ms:g} ms to collect'
+    print(f'd1 batching: up to {args.max_batch} requests, {wait_label}', flush=True)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'

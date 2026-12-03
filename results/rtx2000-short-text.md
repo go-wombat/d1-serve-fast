@@ -54,3 +54,9 @@ Pinned staging took 21–27 microseconds versus 19–25 with reusable pageable m
 ## Long inputs
 
 The separate trial split language MLPs into four chunks above 16,384 rows. At 24,616 input tokens the median of eight warm HTTP calls was 1,327 ms. The first call took 62 seconds with compilation and no background warmup. An earlier installed-version in-process run took 1,347 ms warm. The methods differ, so this is only a rough comparison. There is insufficient evidence to include this change in the patch.
+
+## Adaptive batching
+
+With four maximum slots on RTX PRO 2000 Blackwell, the optional adaptive policy tracks peak outstanding requests over the last six arrivals. It waits zero for one or more than four, 0.5 ms for two, and 1 ms for three or four. The window begins when the worker takes a request. This lets a returning client join a request that waited during the previous inference. Total queue time can exceed the collection window.
+
+Local keep-alive throughput at 1, 2, 4 and 8 steady clients changed from 124/206/224/272 to 132/201/257/265 requests/s. Each row used 232 short requests. A changing workload cycled through 1, 4, 2, 8, 1, 2 and 4 clients every 48 requests. Across 1,344 measured requests after one warm cycle, throughput increased from 182.6 to 189.3 requests/s. Median latency rose from 10.60 to 10.84 ms and p95 from 29.91 to 30.02 ms. These are single runs. The fixed policy remains the default.

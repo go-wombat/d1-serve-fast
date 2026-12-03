@@ -289,6 +289,9 @@ against 211 back to back (0.2 s after: 248). `jetson_clocks`, which holds them a
 owner's choice (it draws more power idle). Where a back-to-back frame's 210 ms go now: 204 ms in the forward, of which
 the GPU waits some 7; 4 ms prompt and picture.
 
+Not in the server yet: [a recipe](orin-recipe.md) that takes the frame to 181 ms and a crop to 117 (inductor's matmul
+templates on 8 SMs, the MLP's gate/up as one INT8 matmul, the vision tower in TensorRT, expandable segments).
+
 ## Settings by GPU
 
 What differs from GPU to GPU is one table in the server, `GPU_DEFAULTS`, with a row for each GPU it was measured

@@ -1,4 +1,4 @@
-# d1-serve-fast
+![d1-serve-fast: fast multimodal inference on one GPU](docs/banner.png)
 
 A fast HTTP server for [LiquidAI d1-2B](https://huggingface.co/LiquidAI/d1-2B) and
 [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) on one NVIDIA GPU. It loads the checkpoint's own

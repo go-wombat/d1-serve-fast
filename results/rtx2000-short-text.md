@@ -60,3 +60,14 @@ The separate trial split language MLPs into four chunks above 16,384 rows. At 24
 With four maximum slots on RTX PRO 2000 Blackwell, the optional adaptive policy tracks peak outstanding requests over the last six arrivals. It waits zero for one or more than four, 0.5 ms for two, and 1 ms for three or four. The window begins when the worker takes a request. This lets a returning client join a request that waited during the previous inference. Total queue time can exceed the collection window.
 
 Local keep-alive throughput at 1, 2, 4 and 8 steady clients changed from 124/206/224/272 to 132/201/257/265 requests/s. Each row used 232 short requests. A changing workload cycled through 1, 4, 2, 8, 1, 2 and 4 clients every 48 requests. Across 1,344 measured requests after one warm cycle, throughput increased from 182.6 to 189.3 requests/s. Median latency rose from 10.60 to 10.84 ms and p95 from 29.91 to 30.02 ms. These are single runs. The fixed policy remains the default.
+
+## Single-request follow-up
+
+On RTX PRO 2000 Blackwell, each comparison used 116 short texts in two shuffled passes. Timings are warm in-process medians including tokenization, with one request at a time.
+
+| Change | Reference, ms | Candidate, ms |
+| --- | ---: | ---: |
+| Custom gate/up projection through 64 rows | 6.7714 | 6.9945 |
+| Finer graph sizes and less padding | 6.7745 | 6.7694 |
+
+Both matched the reference scores on this set. Neither justified changing the runtime. A separate mixed NVFP4 MLP experiment failed during CUDA graph capture and has no valid timing.

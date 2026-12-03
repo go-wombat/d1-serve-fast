@@ -18,6 +18,9 @@ from __future__ import annotations
 import sys
 
 TAIL = 8  # tokens the last two layers compute for a lone row answered at its end (the convolution's window is 7)
+# ... and for one whose answers all sit near its end (a box: presence and four edges in its last 9 tokens), so that the
+# convolution sees the 6 tokens before the first of them
+TAIL_NEAR_END = 16
 
 
 class GraphPath:
@@ -69,10 +72,11 @@ class GraphPath:
         projects every token (its keys and values), then attends, gates, projects and runs its MLP for the tail's
         queries alone; the convolution layer, whose window is 7, runs on the tail alone. Its earlier positions are
         left as the layer before wrote them and never read. 8% of the linear layers' work and a sixth of the
-        attention's, the answer's arithmetic unchanged. `lm.d1_tail_only` turns it on for one pass."""
+        attention's, the answer's arithmetic unchanged. `lm.d1_tail_only`, the tail's length, turns it on for one
+        pass: `TAIL` for an answer at the end, `TAIL_NEAR_END` for answers near it (a box question's)."""
         torch, lm, rotate = self.torch, self.lm, self.rotate
         last, before = lm.layers[-1], lm.layers[-2]
-        lm.d1_tail_only = False
+        lm.d1_tail_only = 0
         if last.is_attention_layer or self.kinds[-2] != 'full_attention':
             return
         full_last, full_before = last.forward, before.forward
@@ -85,6 +89,7 @@ class GraphPath:
             if not lm.d1_tail_only:
                 return full_before(hidden_states, position_embeddings=position_embeddings,
                                    attention_mask=attention_mask, **kwargs)
+            n = lm.d1_tail_only
             attn = before.self_attn
             b, t, _ = hidden_states.shape
             x = before.operator_norm(hidden_states)
@@ -93,28 +98,29 @@ class GraphPath:
             else:
                 q, k, v, g = attn.q_proj(x), attn.k_proj(x), attn.v_proj(x), attn.gate_proj(x)
             d = attn.head_dim
-            q = attn.q_norm(q[:, -TAIL:].reshape(b, TAIL, -1, d)).transpose(1, 2)
+            q = attn.q_norm(q[:, -n:].reshape(b, n, -1, d)).transpose(1, 2)
             k = attn.k_norm(k.reshape(b, t, -1, d)).transpose(1, 2)
             v = v.reshape(b, t, -1, d).transpose(1, 2)
             cos, sin = position_embeddings
-            q, _ = rotate(q, q, cos[:, -TAIL:], sin[:, -TAIL:])
+            q, _ = rotate(q, q, cos[:, -n:], sin[:, -n:])
             _, k = rotate(k, k, cos, sin)
             out = torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=attn.scaling, enable_gqa=True)
-            gate = torch.sigmoid(g[:, -TAIL:]).unsqueeze(-1)
-            y = attn.o_proj((out.transpose(1, 2) * gate).reshape(b, TAIL, -1).contiguous())
+            gate = torch.sigmoid(g[:, -n:]).unsqueeze(-1)
+            y = attn.o_proj((out.transpose(1, 2) * gate).reshape(b, n, -1).contiguous())
             if before.use_sandwich_norm:
                 y = before.post_operator_norm(y)
-            return torch.cat([hidden_states[:, :-TAIL], ffn(before, hidden_states[:, -TAIL:] + y)], dim=1)
+            return torch.cat([hidden_states[:, :-n], ffn(before, hidden_states[:, -n:] + y)], dim=1)
 
         def last_forward(hidden_states, position_embeddings=None, attention_mask=None, **kwargs):
             if not lm.d1_tail_only:
                 return full_last(hidden_states, position_embeddings=position_embeddings,
                                  attention_mask=attention_mask, **kwargs)
-            tail = hidden_states[:, -TAIL:]
+            n = lm.d1_tail_only
+            tail = hidden_states[:, -n:]
             y = last.conv(hidden_states=last.operator_norm(tail), past_key_values=None, attention_mask=None)
             if last.use_sandwich_norm:
                 y = last.post_operator_norm(y)
-            return torch.cat([hidden_states[:, :-TAIL], ffn(last, tail + y)], dim=1)
+            return torch.cat([hidden_states[:, :-n], ffn(last, tail + y)], dim=1)
 
         before.forward, last.forward = before_forward, last_forward
 
@@ -255,12 +261,18 @@ class GraphPath:
             head = self.slots.output_head
             self.slots.output_head = lambda model: (lambda x: self._options(x, index))
             ids = seqs[batch[0]][2]
-            self.lm.d1_tail_only = (len(batch) == 1 and pointer is None and self.engine.attention == 'set'
-                                    and len(ids) > 2 * TAIL and all(s[3] == len(ids) - 1 for s in slots))
+            tail = 0
+            if len(batch) == 1 and pointer is None and self.engine.attention == 'set':
+                first = min(s[3] for s in slots)
+                if all(s[3] == len(ids) - 1 for s in slots):
+                    tail = TAIL
+                elif first >= len(ids) - TAIL_NEAR_END + 6:  # the convolution reads the 6 tokens before each answer
+                    tail = TAIL_NEAR_END
+            self.lm.d1_tail_only = tail if len(ids) > 2 * tail else 0
             try:
                 return self.original(seqs, batch, slots, pointer)
             finally:
                 self.slots.output_head = head
-                self.lm.d1_tail_only = False
+                self.lm.d1_tail_only = 0
         hidden = self._packed([seqs[b][2] for b in batch], [(s[0], s[3]) for s in slots])
         return self._options(hidden, index), None

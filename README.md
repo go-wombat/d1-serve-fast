@@ -40,8 +40,8 @@ On a [Jetson Orin Nano](docs/design.md#jetson-orin-nano) (8 GB, JetPack 6), a th
 
 | | BF16 | INT8 (`--quant int8`) |
 | --- | :---: | :---: |
-| Frame, 640×512 | **1.35×**<br><sub>399 → 295 ms</sub> | **1.74×**<br><sub>399 → 230 ms</sub> |
-| Crop, 384×384 | **1.37×**<br><sub>233 → 170 ms</sub> | **1.68×**<br><sub>233 → 138 ms</sub> |
+| Frame, 640×512 | **1.35×**<br><sub>399 → 295 ms</sub> | **1.88×**<br><sub>399 → 212 ms</sub> |
+| Crop, 384×384 | **1.37×**<br><sub>233 → 170 ms</sub> | **1.80×**<br><sub>233 → 129 ms</sub> |
 
 [d1-Omni-2B](docs/design.md#d1-omni-2b), how many times faster than its own engine on the same card:
 

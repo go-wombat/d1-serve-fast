@@ -15,6 +15,7 @@ Request images are decoded in memory; no request payloads are saved or logged.
 import argparse
 import base64
 import binascii
+import functools
 from concurrent.futures import Future, ThreadPoolExecutor
 import gc
 import heapq
@@ -274,6 +275,7 @@ def main():
     drop_file_cache(args.checkpoint)
     model.fuse_projections = lambda: None  # fused below, as linears torchao quantizes
     _ = model.engine  # its lazy initialization calls model.to(), outside inference_mode
+    cache_encode(model.engine.tokenizer)
     package = type(model).__module__.rsplit('.', 1)[0]
 
     def image_question(state, questions, images):
@@ -433,6 +435,7 @@ def main():
         processor = model.engine.media.processor.image_processor
         preprocess = processor.preprocess
         processor.preprocess = lambda images, *a, **kw: preprocess(images, *a, **{'device': 'cuda', **kw})
+        install_fast_picture_encode(torch, model.engine.media, sys.modules[package + '.image_processing_lfm3_vl'])
     if args.shifted_conv:
         # under torch.compile the short convolution is d1's `depthwise`; as shifted sums inductor fuses it with
         # the gates around it (eager inference keeps d1's Triton kernel)
@@ -765,6 +768,71 @@ def main():
     print(f'Ready: d1 {precision} on {args.host}:{args.port} after {time.perf_counter() - started:.1f} s; '
           f'{len(steps)} warm-up steps follow', flush=True)
     server.serve_forever()
+
+
+def cache_encode(tokenizer) -> None:
+    """The tokenizer's `encode` of a text it has seen: a prompt repeats (the same question over a camera's frames of
+    one size, whose markup is the same), and its tokens took some 3 ms of a frame on a Jetson Orin."""
+    encode = tokenizer.encode
+
+    @functools.lru_cache(maxsize=1024)
+    def cached(text, add_special_tokens):
+        return tuple(encode(text, add_special_tokens=add_special_tokens))
+
+    def encode_cached(text, *args, add_special_tokens=True, **kwargs):
+        if args or kwargs or not isinstance(text, str):
+            return encode(text, *args, add_special_tokens=add_special_tokens, **kwargs)
+        return list(cached(text, add_special_tokens))
+
+    tokenizer.encode = encode_cached
+
+
+def install_fast_picture_encode(torch, reader, processing) -> None:
+    """A picture that needs no resizing (its sides multiples of the processor's 32 and its pixels within bounds, as a
+    camera's 640x512 frame) skips the processor's call: its bytes go to the GPU and through the processor's own
+    rescale-and-normalize and patchify, and its expanded markup, the same for every picture of its grid, is reused. On
+    a Jetson Orin the processor's call took 7.5 ms of a frame. The first picture of each size goes both ways, and the
+    short way is kept for that size only if its pixel values are the same bits."""
+    import numpy as np
+
+    original = reader._encode
+    ip = reader.processor.image_processor
+    factor = ip.patch_size * ip.merge_size
+    bounds = {k: ip.size[k] if isinstance(ip.size, dict) else getattr(ip.size, k) for k in ('shortest_edge', 'longest_edge')}
+    markup = {}  # (width, height) -> the expanded markup and the processor's outputs but the pixels', or None
+
+    def pixels(image):
+        x = torch.from_numpy(np.asarray(image)).permute(2, 0, 1)[None].to('cuda')
+        x = ip.rescale_and_normalize(x, ip.do_rescale, ip.rescale_factor, ip.do_normalize, ip.image_mean, ip.image_std)
+        patches, grid_h, grid_w = ip.patchify(x, patch_size=ip.patch_size, merge_size=ip.merge_size,
+                                              temporal_patch_size=ip.temporal_patch_size)
+        return patches[0], torch.tensor([[1, grid_h, grid_w]], dtype=torch.long)
+
+    def encode(item):
+        if item.type != 'image':
+            return original(item)
+        image = reader._decoded(item)
+        if image.mode != 'RGB':
+            return original(item)
+        w, h = image.size
+        if processing.smart_resize(h, w, factor=factor, min_pixels=bounds['shortest_edge'],
+                                   max_pixels=bounds['longest_edge']) != (h, w):
+            return original(item)
+        if (w, h) not in markup:
+            text, out = original(item)
+            mine, grid = pixels(image)
+            same = (torch.equal(mine, out['pixel_values'].to(mine.device))
+                    and torch.equal(grid, out['image_grid_thw'].cpu()))
+            markup[(w, h)] = (text, {k: v for k, v in out.items() if k not in ('pixel_values', 'image_grid_thw')},
+                              out['pixel_values'].dtype, out['pixel_values'].device) if same else None
+            return text, out
+        if markup[(w, h)] is None:
+            return original(item)
+        text, rest, dtype, device = markup[(w, h)]
+        values, grid = pixels(image)
+        return text, {**rest, 'pixel_values': values.to(device=device, dtype=dtype), 'image_grid_thw': grid}
+
+    reader._encode = encode
 
 
 def int8_linears(torch, backbone, names) -> None:

@@ -252,10 +252,12 @@ Server ms (the checkpoint's own engine eager; this server with its defaults), an
 
 | Request | Its engine | BF16 | INT8 |
 | --- | ---: | ---: | ---: |
-| Thermal frame, 640×512 (413 tokens) | 399 | **295** | **230** |
-| Frame, 960×576 | 606 | **439** | **353** |
-| Frame, 1280×720 | 888 | **633** | **532** |
-| Crop, 384×384 | 233 | **170** | **138** |
+| Thermal frame, 640×512 (413 tokens) | 399 | **295** | **212** |
+| Frame, 960×576 | 606 | **439** | **330** |
+| Frame, 1280×720 | 888 | **633** | **507** |
+| Crop, 384×384 | 233 | **170** | **129** |
+
+(INT8 with the three changes below; BF16 before them.)
 
 Where a 640×512 frame's 306 ms go (BF16): matmuls 226 ms, at about 9.8 TFLOPS, this GPU's BF16 rate; fused
 element-wise 25, attention 10; the GPU waits on the CPU 35 ms (600 kernels). So the rest is the precision: Ampere's
@@ -269,6 +271,23 @@ Boxes, on 52 synthetic thermal crops with the true box and 90 frames of sample v
 the picture at most, finds the same (28 of 39 with IoU ≥ 0.5, all 13 empty ones empty), and agrees on the frames but 2
 whose presence is about even; INT8 moves an edge by 0.022 at most (IoU with the engine's box 0.974), finds the same 28,
 and differs on one frame's presence. A frame of a size not compiled yet takes up to 5 minutes once.
+
+Three changes then took a 640×512 frame from 230 to 212 ms in INT8, the boxes the same bits:
+
+- **The last two layers for a box question's tail.** A box question's five answer slots (its presence and four
+  edges) sit in the prompt's last 9 tokens, so the last two layers run for the last 16 (`TAIL_NEAR_END`: the
+  convolution reads the 6 tokens before each slot), as an answer at the end does for 8. 230 → 223 ms.
+- **The picture's way to the GPU.** A picture that needs no resizing (sides multiples of 32 within the pixel bounds,
+  as 640×512) skips the processor's call: its bytes go to the GPU through the processor's own rescale-and-normalize
+  and patchify, and its expanded markup, the same for every picture of its grid, is reused; the first picture of each
+  size goes both ways and keeps the short one only if its pixel values are the same bits. 7.5 → 2.1 ms.
+- **The prompt's tokens cached** (`tokenizer.encode` of a text seen before): the same question over frames of one
+  size is the same text.
+
+The GPU's clock and the memory's drop while the device idles: a frame sent a second after the last took 301 ms
+against 211 back to back (0.2 s after: 248). `jetson_clocks`, which holds them at their maximum, is the device's
+owner's choice (it draws more power idle). Where a back-to-back frame's 210 ms go now: 204 ms in the forward, of which
+the GPU waits some 7; 4 ms prompt and picture.
 
 ## Settings by GPU
 

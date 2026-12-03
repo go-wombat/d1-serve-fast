@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.9 — 2026-12-03
+
+- A box question's answers, all in its prompt's last 9 tokens, get the last two layers' shortcut too (the last 16
+  tokens): on the Jetson Orin 230 → 223 ms a 640×512 frame in INT8, the boxes the same bits.
+- A picture that needs no resizing goes to the GPU without the processor's call (the processor's own normalize and
+  patchify, its markup reused, checked against the processor's pixels once a size), and the prompt's tokens are
+  cached: 223 → 212 ms on the Orin.
+
 ## 0.1.8 — 2026-12-02
 
 - Jetson Orin (JetPack 6): `docker/Dockerfile.jetson`, and a start that fits an 8 GB Orin Nano: the weights straight to

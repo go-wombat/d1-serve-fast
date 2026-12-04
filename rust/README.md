@@ -139,6 +139,31 @@ After adding extraction, a synthetic invoice matched the Python worker on four v
 | After 238-token invoice | 251 MiB | 2,246 MiB |
 | After growing to 8,192 tokens | 251 MiB | 2,586 MiB |
 
+### Desktop attention and graph capture
+
+On RTX PRO 2000 Blackwell, the text kernel now skips key tiles hidden from all 16 queries. It preserves the original softmax chunks and warp reduction order. Inputs of 512 tokens or more round up to 128 rows instead of 256. This can retain more graph sizes. Capturing a graph no longer runs an extra forward pass when the workspace grows.
+
+One client used loopback HTTP with keep-alive. The short set uses `data/texts.json` through 400 characters, shuffled with Python seed 12, and asks whether the text contains personally identifiable information. Excluding the first request per native size leaves 108 timings. Median latency moved from 7.119 to 7.084 ms and p95 from 8.873 to 8.947 ms. Treat short latency as unchanged. All 116 probabilities, eight longer text answers and the three-question numeric fixture matched the previous native build exactly.
+
+| Input tokens | Previous FP8 ms | Current FP8 ms | llama.cpp Q8_0 ms |
+|---:|---:|---:|---:|
+| 552 | 29.78 | 24.68 | 43.80 |
+| 679 | 31.99 | 30.95 | 57.52 |
+| 852 | 43.11 | 37.49 | 68.61 |
+| 1,062 | 55.86 | 49.51 | 88.09 |
+| 1,532 | 71.84 | 69.96 | 122.02 |
+| 2,079 | 115.74 | 105.24 | 175.35 |
+| 3,107 | 186.96 | 173.47 | 285.59 |
+| 4,122 | 270.66 | 256.51 | 438.48 |
+
+For comparison, we ran [llama.cpp b12977](https://github.com/ggml-org/llama.cpp/releases/tag/b12977) on the same GPU with [LiquidAI Q8_0](https://huggingface.co/LiquidAI/d1-2B-GGUF), full GPU offload, one slot and 8,192 for context, batch and microbatch. On the same 108 short requests it took **12.576 ms median and 17.597 ms p95**. Both configurations matched all 116 synthetic labels at 0.5. The median absolute probability difference was 0.00244 and the maximum was 0.0280. Quantization differs, so this compares deployments and cannot isolate engine overhead.
+
+Long timings average two warm calls per synthetic length. Savings depend on padding. The first call that grew the workspace for 4,122 tokens took 537.62 → 259.15 ms in this run. This includes graph creation and excludes server startup.
+
+We also tried combining 47 residual updates with the following RMSNorm and rowwise FP8 conversion, preserving BF16 rounding. Median short latency was 7.153 ms with fusion alone. We dropped it. Adding tile skipping to that experiment reduced warm latency at 4,122 tokens from 271.85 to 262.58 ms.
+
+Related work includes [FlashAttention-2](https://arxiv.org/abs/2307.08691), [vLLM operator fusion](https://github.com/vllm-project/vllm/blob/main/docs/design/fusions.md) and [Mirage persistent kernels](https://arxiv.org/abs/2512.22219). These measurements use the local CUDA implementation.
+
 ### Typed extraction checks
 
 The Rust worker matched the reference on invoice fields, offsets, missing date and payment decision. Nested JSON also matched, including an escaped quote and the path `/invoices/0/a~1b~0c`. Confidence values differed. The process used 252 MiB host PSS and 2,246 MiB GPU memory during these short requests.

@@ -103,8 +103,12 @@ __global__ void attend(const B *x, const int *ids, bool sliding, B *out, int val
         first = max(first, base - 255);
         last = min(last, base + 16);
     }
-    for (int offset = first / width * width; offset < last; offset += width) {
-        int span = min(width, m - offset);
+    // Keep the original softmax chunks and lane assignments. Trim only keys
+    // masked for all 16 queries, in whole WMMA tiles (32 keys on the left).
+    for (int chunk = first / width * width; chunk < last; chunk += width) {
+        int offset = Vision ? chunk : max(chunk, first / 32 * 32);
+        int end = Vision ? m : (last + 15) / 16 * 16;
+        int span = min(chunk + width, end) - offset;
         for (int key = warp * 16; key < span; key += 64) {
             fragment<accumulator, 16, 16, 16, float> dot;
             fill_fragment(dot, 0.f);

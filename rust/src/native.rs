@@ -279,11 +279,6 @@ impl Engine {
     }
     unsafe fn capture(&self, m: i32, embed: bool) -> P {
         let s = self.stream;
-        // Initialize CUTLASS and CUDA modules before the first capture.
-        if self.graphs.is_empty() {
-            self.forward(m, true);
-            check(cudaStreamSynchronize(s));
-        }
         check(cudaStreamBeginCapture(s, 0));
         self.forward(m, embed);
         let (mut graph, mut exec) = (null_mut(), null_mut());
@@ -317,7 +312,7 @@ impl Engine {
         let m = if len < 512 {
             ((len / 16 + 1) * 16).max(48)
         } else {
-            len.div_ceil(256) * 256
+            len.div_ceil(128) * 128
         };
         self.reserve(m);
         let mut input = Vec::with_capacity(1 + 4 * m + 2 * count);

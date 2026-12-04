@@ -1,4 +1,5 @@
-//! Desktop d1 text worker. One GPU stream serves JSON lines or HTTP.
+//! Desktop d1 worker. One GPU stream serves JSON lines or HTTP.
+mod boxes;
 mod prompt;
 mod values;
 use d1_rows::native::{Engine, MAX, MAX_LOGITS};
@@ -92,7 +93,7 @@ fn serve(
                 reply(
                     req,
                     200,
-                    json!({"status":"ok","model":"d1","precision":"FP8","engine":"rust","max_tokens":MAX,"max_batch":4,"image_formats":["jpeg","png","webp"],"question_types":["noul","choice","score","text","number","date"]}),
+                    json!({"status":"ok","model":"d1","precision":"FP8","engine":"rust","max_tokens":MAX,"max_batch":4,"image_formats":["jpeg","png","webp"],"question_types":["noul","choice","score","text","number","date","box","boxes"],"max_boxes":boxes::LIMIT}),
                     None,
                 );
             } else if req.method() != &Method::Post

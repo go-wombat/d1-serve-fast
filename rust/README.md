@@ -31,6 +31,8 @@ POST the same JSON to `/v1/systemone` or `/decisions/v1/systemone`. GET `/health
 | `text` | One source substring, Unicode character offsets and presence probability, or null |
 | `date` | Source text and normalized ISO date or timestamp |
 | `number` | Written value and unit, or a range estimate with an interval |
+| `box` | One normalized rectangle or null, presence and confidence |
+| `boxes` | Ordered rectangles, count, presence by rank and a truncation flag |
 
 Mix questions in one request with a string or JSON state. A span inside one JSON string includes its [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901). Character offsets refer to the formatted state, including escapes. The returned text is unescaped. The span limit is 512 tokens for text and 32 for dates and numbers.
 
@@ -71,18 +73,40 @@ Add an `images` array to the same request. Supply JPEG, PNG or WebP as data URLs
 
 The first image loads the BF16 vision weights from the same checkpoint. CUDA normalizes RGB, packs patches, runs the 14 vision layers and projects each 2×2 block into one language embedding. Image requests replay the language graph after those rows have been filled. Text-only graphs still include the embedding lookup. The worker retains vision weights and reuses scratch memory. Keep the checkpoint available throughout the process lifetime.
 
-Multiple images can share a request within the context limit. The native worker supports the question types listed above. Span extraction reads the text state. Image coordinates (`box`, `boxes`), audio and video are unsupported.
+Multiple images can share a request within the context limit. The native worker supports the question types listed above. Span extraction reads the text state. Audio and video are unsupported.
 
-### Existing Docker service
+### Image coordinates
 
-[compose.native.yaml](compose.native.yaml) replaces the command and health check of the desktop `d1` service. It expects the existing CUDA 13 image, checkpoint mount and private network. It adds no published ports. Use only with a private base service. The existing image still contains Python packages.
+Use the d1-2B checkpoint with prompt version 1, numeric edge tokens and median readout. For example, pass an image and these questions.
 
-```sh
-export D1_NATIVE_BINARY=/absolute/path/to/d1-text
-docker compose -f compose.yaml -f /path/to/rust/compose.native.yaml up -d --no-build --no-deps d1
+```json
+{
+  "circle": {"type": "box", "instructions": "The blue circle."},
+  "rectangles": {"type": "boxes", "instructions": "All red rectangles.", "max": 3}
+}
 ```
 
+Coordinates are fractions of the image dimensions. Each result has `top`, `bottom`, `left` and `right` inside `box`. A missing single object returns `box: null`. For `boxes`, the optional integer `max` is 1–16 and defaults to 16. When `at_least` is true, the count reached that limit. The worker uses the checkpoint calibration tables and 512 deterministic samples for confidence.
+
+### Native Docker service
+
+Build the release binary above on Linux x86-64. With `CUDA_LIB` still set, run the following from the repository root. Set `MODEL_DIR` to the parent of the `checkpoint` directory.
+
+```sh
+export MODEL_DIR=/path/to/model-directory
+rust/build-image.sh
+docker compose --project-directory "$MODEL_DIR" -f "$PWD/rust/compose.native.yaml" up -d --no-build d1
+```
+
+The script packages the binary, dynamic loader and runtime libraries in a scratch image tagged `wombat/d1-serve-fast:current`. Set `D1_IMAGE` to override the tag for both commands. The NVIDIA container runtime supplies the driver. Compose mounts the weights, tokenizer, configuration and calibration read-only. The service and its health check run without Python. The external `model-private` network must already exist. Port 18080 has no host binding.
+
+On the desktop, the replacement image was 612 MB versus 6.17 GB previously, excluding checkpoint files. After image and text requests the native process used 529 MiB RSS and 2,664 MiB GPU memory. Container memory also includes the file cache for the mapped checkpoint.
+
 ### HTTP results on RTX PRO 2000
+
+#### Coordinate checks
+
+Three requests on one synthetic 256×256 image covered a single circle, an absent triangle, two rectangles, the default limit and truncation at one. Counts, null results, truncation flags and token counts matched Python. Across 24 edge coordinates the mean absolute difference was 0.76 pixels and the largest was 3.33 pixels. This measures agreement with the reference worker. It does not measure accuracy against the drawing.
 
 #### Native image worker
 

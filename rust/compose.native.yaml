@@ -1,9 +1,17 @@
+name: d1-2b
 services:
   d1:
+    image: ${D1_IMAGE:-wombat/d1-serve-fast:current}
+    pull_policy: never
+    container_name: d1-2b-server
+    restart: unless-stopped
+    gpus: all
     volumes:
-      - ${D1_NATIVE_BINARY:-./native/target/release/d1-text}:/usr/local/bin/d1-text:ro
-    environment:
-      LD_LIBRARY_PATH: /opt/runtime/nvidia/cu13/lib
-    command: ["/usr/local/bin/d1-text", "/models/checkpoint", "--listen", "0.0.0.0:18080"]
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/d1-text", "--health", "127.0.0.1:18080"]
+      - ./checkpoint/model.safetensors:/models/checkpoint/model.safetensors:ro
+      - ./checkpoint/config.json:/models/checkpoint/config.json:ro
+      - ./checkpoint/tokenizer.json:/models/checkpoint/tokenizer.json:ro
+      - ./checkpoint/calibration.json:/models/checkpoint/calibration.json:ro
+    networks: [model-private]
+networks:
+  model-private:
+    external: true

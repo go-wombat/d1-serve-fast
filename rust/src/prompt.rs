@@ -1,3 +1,4 @@
+use crate::boxes;
 use d1_rows::native::{Picture, Sequence, MAX, MAX_LOGITS};
 use serde_json::{json, Map, Value};
 use std::{fs, path::Path};
@@ -9,6 +10,7 @@ pub struct Prompt {
     specials: Vec<String>,
     calibration: Value,
     yes_no: Vec<Vec<u32>>,
+    edges: Vec<Vec<u32>>,
     set_size: usize,
     numeric_tokens: bool,
 }
@@ -23,6 +25,7 @@ fn reads_span(kind: &str) -> bool {
     matches!(kind, "text" | "date" | "number")
 }
 struct Question {
+    blocks: usize,
     grid: Vec<f64>,
     unit: Option<String>,
     kind: String,
@@ -55,6 +58,7 @@ impl Prompt {
             specials,
             calibration: read("calibration.json")?,
             yes_no: vec![],
+            edges: vec![],
             set_size: set_size.max(1),
             numeric_tokens: config["d1_numbers"] == true,
         };
@@ -64,6 +68,18 @@ impl Prompt {
                 return Err("Missing yes/no tokens".into());
             }
             p.yes_no.push(ids);
+        }
+        if p.numeric_tokens
+            && config["d1_prompt"].as_u64().unwrap_or(1) == 1
+            && config["d1_box_edges"].as_str().unwrap_or("median") == "median"
+        {
+            p.edges = (0..1000)
+                .map(|i| {
+                    let label = i.to_string();
+                    p.single(&label).map(|id| p.ids(&label, id))
+                })
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
         }
         Ok(p)
     }
@@ -126,6 +142,17 @@ impl Prompt {
             Value::String(s) => Some(s.clone()),
             _ => return Err("Expected a string unit".into()),
         };
+        let blocks = match (kind.as_str(), q.get("max")) {
+            ("box", None) => 1,
+            ("boxes", None) => boxes::LIMIT,
+            ("boxes", Some(n)) => {
+                n.as_u64()
+                    .filter(|&n| (1..=boxes::LIMIT as u64).contains(&n))
+                    .ok_or("boxes.max must be an integer from 1 to 16")? as usize
+            }
+            (_, Some(_)) => return Err("max is only valid for boxes".into()),
+            _ => 0,
+        };
         let mut grid = vec![];
         if q.get("range").is_some() {
             if kind != "number" || multiple {
@@ -139,6 +166,13 @@ impl Prompt {
         let mut groups = vec![];
         let mut body = instruction.to_owned();
         let bucket = match kind.as_str() {
+            "box" | "boxes" if !multiple => {
+                if self.edges.is_empty() {
+                    return Err("Expected the d1-2B numeric edge vocabulary and prompt v1".into());
+                }
+                body += &boxes::instructions(kind == "boxes");
+                String::new()
+            }
             "estimate" => {
                 let bounds = q["range"]
                     .as_array()
@@ -288,11 +322,7 @@ impl Prompt {
                 );
                 "text".into()
             }
-            _ => {
-                return Err(
-                    "Native text supports noul, choice, score, text, number and date".into(),
-                )
-            }
+            _ => return Err("Unsupported question type or multiple flag".into()),
         };
         // Typed estimates use raw logits and the inverse quantile table.
         let temperature = if multiple || kind == "estimate" {
@@ -305,6 +335,7 @@ impl Prompt {
         };
         Ok((
             Question {
+                blocks,
                 grid,
                 unit,
                 kind,
@@ -381,6 +412,29 @@ impl Prompt {
             let seq = sequences.last_mut().unwrap();
             let mut markers = vec![];
             let head = if first { prefix.as_str() } else { header };
+            if question.blocks != 0 {
+                boxes::markers(
+                    &mut suffix,
+                    head.len(),
+                    question.kind == "boxes",
+                    question.blocks,
+                    &mut markers,
+                );
+                if question.kind == "boxes" && question.blocks < boxes::LIMIT {
+                    let with_newline = format!("{suffix}\n");
+                    let enc = self
+                        .tokenizer
+                        .encode(with_newline.as_str(), false)
+                        .map_err(|e| e.to_string())?;
+                    if enc
+                        .get_offsets()
+                        .last()
+                        .is_some_and(|&(a, b)| a < suffix.len() && b == with_newline.len())
+                    {
+                        suffix = with_newline
+                    }
+                }
+            }
             if reads_span(&question.kind) {
                 suffix += "start:";
                 markers.push(head.len() + suffix.len() - 1);
@@ -470,7 +524,7 @@ impl Prompt {
             if slots.is_empty() {
                 slots.push(enc.len() - 1)
             }
-            for slot in slots {
+            for (i, slot) in slots.into_iter().enumerate() {
                 if reads_span(&question.kind) {
                     seq.reads.extend(
                         positions
@@ -478,7 +532,14 @@ impl Prompt {
                             .map(|&(row, _, _)| [(base + slot) as u32, !row]),
                     );
                 }
-                for &id in question.groups.iter().flatten() {
+                let groups = if question.blocks == 0 {
+                    &question.groups
+                } else if i % 5 == 0 {
+                    &self.yes_no
+                } else {
+                    &self.edges
+                };
+                for &id in groups.iter().flatten() {
                     seq.reads.push([(base + slot) as u32, id]);
                 }
             }
@@ -509,15 +570,14 @@ impl Prompt {
                 scores = scores.as_slice()[2 * n..].iter();
                 continue;
             }
-            let mut distribution = || {
-                let mut p: Vec<f64> = q
-                    .groups
+            let mut read = |groups: &[Vec<u32>], temperature: f64| {
+                let mut p: Vec<f64> = groups
                     .iter()
                     .map(|g| {
                         g.iter()
                             .map(|_| *scores.next().unwrap() as f64)
                             .fold(f64::NEG_INFINITY, f64::max)
-                            / q.temperature
+                            / temperature
                     })
                     .collect();
                 let peak = p.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -530,6 +590,17 @@ impl Prompt {
                 }
                 p
             };
+            if q.blocks != 0 {
+                let value = boxes::answer(
+                    q.kind == "boxes",
+                    q.blocks,
+                    |present| read(if present { &self.yes_no } else { &self.edges }, 1.),
+                    |key, p| self.calibrate(key, p),
+                );
+                answers.insert(name.clone(), value);
+                continue;
+            }
+            let mut distribution = || read(&q.groups, q.temperature);
             let value = if q.kind == "multiple" {
                 let mut choices = vec![];
                 let mut probs = Map::new();

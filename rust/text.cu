@@ -110,15 +110,19 @@ __device__ __forceinline__ void copy16(B *dst, const B *src, bool valid) {
                  "r"(valid ? 16 : 0));
 }
 
+// XOR the 16-byte column with the low row bits so ldmatrix reads distinct banks.
+__device__ __forceinline__ int kv_index(int row, int col) {
+    return row * 128 + (col ^ ((row & 7) * 8));
+}
+
 // FlashAttention-2 for the language layers on BF16 tensor cores, with head size 128 and 16 query
 // heads over 4 key/value heads. A query sees the keys of its sequence; in sliding layers only itself
 // and the 255 before it, in full layers all but other questions' rows. The sigmoid gate scales the
 // output.
 __global__ void __launch_bounds__(128)
     text_flash(const B *x, const int *ids, bool sliding, B *out, int m, int start) {
-    constexpr int T = 64, P = 136; // keys per tile; padded rows keep ldmatrix free of bank conflicts
-    __shared__ __align__(16) B ks[T * P], vs[T * P];
-    __shared__ int groups[T];
+    constexpr int T = 64;
+    __shared__ __align__(16) B ks[T * 128], vs[T * 128];
     int h = blockIdx.y, kv = h / 4, warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4,
         t = lane % 4;
     int base = start + blockIdx.x * 64, row[2] = {base + warp * 16 + g, base + warp * 16 + g + 8};
@@ -151,7 +155,7 @@ __global__ void __launch_bounds__(128)
     auto load = [&](B *tile, int key0, int col) {
         for (int i = threadIdx.x; i < T * 16; i += 128) {
             int r = i / 16, c = i % 16 * 8, key = key0 + r;
-            copy16(tile + r * P + c, x + min(key, to - 1) * 3088 + col + kv * 128 + c, key < to);
+            copy16(tile + kv_index(r, c), x + min(key, to - 1) * 3088 + col + kv * 128 + c, key < to);
         }
         asm volatile("cp.async.commit_group;");
     };
@@ -160,8 +164,6 @@ __global__ void __launch_bounds__(128)
         // Finish reading the previous V before replacing it.
         __syncthreads();
         load(vs, key0, 2560);
-        if (threadIdx.x < T)
-            groups[threadIdx.x] = key0 + threadIdx.x < to ? ids[1 + 4 * (key0 + threadIdx.x) + 3] : 0;
         asm volatile("cp.async.wait_group 1;");
         __syncthreads();
         float s[8][4] =
@@ -169,7 +171,7 @@ __global__ void __launch_bounds__(128)
         for (int b = 0; b < 8; ++b)
             for (int j = 0; j < 8; j += 2) {
                 unsigned k[4]; // keys 8b..8b+7: dimensions 16j.., 16j+8.., 16(j+1).., 16(j+1)+8..
-                ldsm4(k, ks + (8 * b + lane % 8) * P + 16 * (j + lane / 16) + 8 * (lane / 8 % 2));
+                ldsm4(k, ks + kv_index(8 * b + lane % 8, 16 * (j + lane / 16) + 8 * (lane / 8 % 2)));
                 mma16816(s[b], q[j], k[0], k[1]);
                 mma16816(s[b], q[j + 1], k[2], k[3]);
             }
@@ -186,7 +188,7 @@ __global__ void __launch_bounds__(128)
             for (int b = 0; b < 8; ++b)
                 for (int e = 0; e < 4; ++e) {
                     int i = e / 2, r = row[i], local = 8 * b + 2 * t + (e & 1), key = key0 + local;
-                    int other = groups[local];
+                    int other = !sliding && group[i] && key < to ? ids[1 + 4 * key + 3] : 0;
                     if (key >= to || key < first[i] || key >= end[i] ||
                         (sliding ? key > r || key <= r - 256 : group[i] && other && group[i] != other))
                         s[b][e] = -INFINITY;
@@ -227,7 +229,7 @@ __global__ void __launch_bounds__(128)
         for (int d = 0; d < 16; d += 2)
             for (int j = 0; j < 4; ++j) {
                 unsigned v[4]; // keys 16j.. and 16j+8.. for dimensions 8d.. and 8(d+1)..
-                ldsm4t(v, vs + (16 * j + 8 * (lane / 8 % 2) + lane % 8) * P + 8 * (d + lane / 16));
+                ldsm4t(v, vs + kv_index(16 * j + 8 * (lane / 8 % 2) + lane % 8, 8 * (d + lane / 16)));
                 mma16816(o[d], p[j], v[0], v[1]);
                 mma16816(o[d + 1], p[j], v[2], v[3]);
             }

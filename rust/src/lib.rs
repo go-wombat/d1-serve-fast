@@ -136,3 +136,6 @@ pub unsafe extern "C" fn probabilities(
     }
     true
 }
+
+#[cfg(feature = "cuda")]
+mod gpu;

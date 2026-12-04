@@ -9,3 +9,6 @@ crate-type = ["cdylib"]
 [dependencies]
 memmap2 = "0.9"
 safetensors = { version = "0.6", default-features = false, features = ["std"] }
+
+[features]
+cuda = []

@@ -201,11 +201,11 @@ def fp8_rowwise_works(torch) -> bool:
         return False
 
 
-def main(text_experiment=None):
+def main(text_experiment=None, text_loader=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--host', default='127.0.0.1')
-    parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--port', type=int, required=text_experiment is None)
     parser.add_argument('--quant', choices=['none', 'tensor', 'row', 'int8'], default='row')
     parser.add_argument('--fp4', choices=['none', 'mlp', 'all'], default='none')  # NVFP4 W4A4 for these linears
     parser.add_argument('--fp8-attention', action=argparse.BooleanOptionalAction, default=False)
@@ -275,8 +275,11 @@ def main(text_experiment=None):
     import importlib.util
     straight = {'device_map': 'cuda'} if importlib.util.find_spec('accelerate') else {}
     drop_file_cache(args.checkpoint)
-    model = AutoModel.from_pretrained(str(args.checkpoint), trust_remote_code=True, dtype=torch.bfloat16,
-                                      attn_implementation='sdpa', **straight).eval().to('cuda')
+    if text_loader is None:
+        model = AutoModel.from_pretrained(str(args.checkpoint), trust_remote_code=True, dtype=torch.bfloat16,
+                                          attn_implementation='sdpa', **straight).eval().to('cuda')
+    else:
+        model = text_loader(args.checkpoint)
     drop_file_cache(args.checkpoint)
     model.fuse_projections = lambda: None  # fused below, as linears torchao quantizes
     _ = model.engine  # its lazy initialization calls model.to(), outside inference_mode
@@ -288,7 +291,7 @@ def main(text_experiment=None):
 
     color = {'color': {'type': 'choice', 'instructions': 'What color is the image?',
                        'criteria': {'blue': 'Blue', 'red': 'Red'}}}
-    if args.quant in ('row', 'tensor'):  # the unquantized answer, to compare with the FP8 model's below (BF16 and INT8
+    if text_loader is None and args.quant in ('row', 'tensor'):  # the unquantized answer, to compare with the FP8 model's below (BF16 and INT8
         # check there alone: run here, before fusing, it fragmented the memory of an 8 GB Jetson by 0.7 GB, and fusing
         # ran out)
         print('BF16 image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
@@ -376,8 +379,9 @@ def main(text_experiment=None):
             activation_dtype=torch.float8_e4m3fn, weight_dtype=torch.float8_e4m3fn, granularity=PerRow(),
             activation_value_lb=1e-12), filter_fn=vision_eligible)
         torch.cuda.empty_cache()
-    print(f'{precision} image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
-          flush=True)
+    if text_loader is None:
+        print(f'{precision} image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
+              flush=True)
 
     if args.fp8_attention:
         # a lone unpadded request's full-attention layers (plain bidirectional SDPA in d1) in FP8 (d1_attn)

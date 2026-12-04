@@ -88,6 +88,7 @@ class GraphPath:
         self.prompt = sys.modules[package + '.prompt']
         self.slots = sys.modules[package + '.slots']
         self.text_rows = text_rows
+        self.native_scores = None
         self.head = model.get_output_embeddings().weight
         self.pad = self.engine.tokenizer.pad_token_id or 0
         positions = torch.arange(self.buckets[-1], device=self.device)[None]
@@ -295,8 +296,9 @@ class GraphPath:
         calibration = self.engine.calibration
         temperatures = [calibration.temperature(q) if t and calibration is not None else 1.0
                         for q, t in zip(qs, tempered)]
-        if self.text_rows is not None:
-            return self.text_rows.readouts(logits, logz.forms, temperatures)
+        scorer = self.native_scores or self.text_rows
+        if scorer is not None:
+            return scorer.readouts(logits, logz.forms, temperatures)
         scores = logits[:, logz.forms].max(-1).astype(np.float64)
         scores /= np.asarray(temperatures)[:, None]
         exps = np.exp(scores - scores.max(-1, keepdims=True))

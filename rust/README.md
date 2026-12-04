@@ -89,9 +89,9 @@ Measured on 2026-12-04 against the Python server on the same device: stock is th
 | 3 frames, 960×576 (633 tokens), median | 610 ms | 398 ms | **216 ms** |
 | 20 frames, 1280×720 (973 tokens), median | 888 ms | 489 ms | **358 ms** |
 | 52 synthetic crops, 384×384 (237 tokens), median | 233 ms | 117 ms | **70 ms** |
-| Memory used by d1 (MemAvailable before and while serving) | | 5.6 GB | **1.9–2.4 GB** |
+| Memory used by d1 | | 5.6 GB | **2.7 GB** |
 
-The Rust worker's memory rose with nearly every consecutive run of the same build, from 1.9 to 2.4 GB over twenty runs, while its own heap stayed at 0.3 GB; the rest is GPU allocations.
+Rust's memory is the process's resident size: 2.68 GB after a 640×512 frame and a crop, 2.75 GB after 1280×720 frames, unchanged over 1,152 further requests. The weights alone take 2.26 GiB. The recipe's figure is the drop in MemAvailable while serving; measured that way the Rust worker showed 1.9 to 2.4 GB, less than its weights, because on the Jetson part of the GPU memory comes from nvmap's page pool, which MemAvailable does not count. On 2026-12-04 the recipe no longer loaded on the same device: nvmap refused an allocation while fusing its BF16 weights.
 
 | 52 synthetic crops with true boxes | Stock | Recipe | Rust |
 |---|---:|---:|---:|

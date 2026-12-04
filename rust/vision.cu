@@ -89,13 +89,31 @@ __global__ void vision_bias(B *x, const B *bias, int width, bool gelu) {
     x[i] = gelu ? B(.5f * v * (1.f + erff(v * .7071067811865475f))) : B(v);
 }
 
+// ldmatrix: four 8x8 BF16 matrices from shared memory into m16n8k16 fragments, as stored or transposed; and an
+// asynchronous 16-byte copy from global to shared memory, zero-filled when invalid.
+__device__ __forceinline__ void ldsm4(unsigned *r, const B *p) {
+    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void ldsm4t(unsigned *r, const B *p) {
+    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void copy16(B *dst, const B *src, bool valid) {
+    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(valid ? 16 : 0));
+}
+
 // The tower's attention as FlashAttention-2 (head size 64, 16 query heads over 8 key/value heads, no mask): four
-// warps take 64 queries, 16 each; tiles of 64 keys and values pass through shared memory once per block; scores,
-// probabilities and outputs stay in registers in the layout of the BF16 m16n8k16 tensor-core instruction. FP32 scores
-// and sums, BF16 probabilities, output rounded to BF16.
+// warps take 64 queries, 16 each. Tiles of 64 keys and values pass through shared memory once per block, the next
+// copied while the current one is read into fragments with ldmatrix. Scores, probabilities and outputs stay in
+// registers in the layout of the BF16 m16n8k16 tensor-core instruction. FP32 scores and sums, BF16 probabilities,
+// output rounded to BF16.
 __global__ void __launch_bounds__(128) vision_flash(const B *x, B *out, int n) {
-    constexpr int T = 64, P = 72;  // keys per tile; padded rows keep the fragment reads free of bank conflicts
-    __shared__ __align__(16) B ks[T * P], vs[T * P];
+    constexpr int T = 64, P = 72;  // keys per tile; padded rows keep ldmatrix free of bank conflicts
+    __shared__ __align__(16) B ks[2][T * P], vs[2][T * P];
     int h = blockIdx.y, kv = h / 2, warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
     int r0 = blockIdx.x * 64 + warp * 16 + g, r1 = r0 + 8;
     const unsigned *words = reinterpret_cast<const unsigned *>(x);
@@ -107,26 +125,36 @@ __global__ void __launch_bounds__(128) vision_flash(const B *x, B *out, int n) {
         q[j][2] = r0 < n ? words[(r0 * 2048 + col + 8) / 2] : 0;
         q[j][3] = r1 < n ? words[(r1 * 2048 + col + 8) / 2] : 0;
     }
-    float o[8][4] = {}, peak[2] = {-INFINITY, -INFINITY}, sum[2] = {};
-    const float scale = 0.125f * 1.4426950408889634f;  // 1 / sqrt(64), for exp2
-    for (int base = 0; base < n; base += T) {
-        __syncthreads();
+    auto load = [&](int buffer, int base) {
         for (int i = threadIdx.x; i < T * 8; i += 128) {
             int r = i / 8, c = i % 8 * 8, key = base + r;
-            uint4 k = make_uint4(0, 0, 0, 0), v = k;
-            if (key < n) {
-                k = *reinterpret_cast<const uint4 *>(x + key * 2048 + 1024 + kv * 64 + c);
-                v = *reinterpret_cast<const uint4 *>(x + key * 2048 + 1536 + kv * 64 + c);
-            }
-            *reinterpret_cast<uint4 *>(ks + r * P + c) = k;
-            *reinterpret_cast<uint4 *>(vs + r * P + c) = v;
+            const B *src = x + min(key, n - 1) * 2048 + 1024 + kv * 64 + c;
+            copy16(ks[buffer] + r * P + c, src, key < n);
+            copy16(vs[buffer] + r * P + c, src + 512, key < n);
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    float o[8][4] = {}, peak[2] = {-INFINITY, -INFINITY}, sum[2] = {};
+    const float scale = 0.125f * 1.4426950408889634f;  // 1 / sqrt(64), for exp2
+    int tiles = (n + T - 1) / T;
+    load(0, 0);
+    for (int tile = 0; tile < tiles; ++tile) {
+        int base = tile * T, buffer = tile & 1;
+        if (tile + 1 < tiles) {
+            load(buffer ^ 1, base + T);
+            asm volatile("cp.async.wait_group 1;");
+        } else {
+            asm volatile("cp.async.wait_group 0;");
         }
         __syncthreads();
+        const B *kt = ks[buffer], *vt = vs[buffer];
         float s[8][4] = {};  // scores for keys 8b..8b+7: rows g (0, 1) and g + 8 (2, 3), keys 2t and 2t + 1
         for (int b = 0; b < 8; ++b)
-            for (int j = 0; j < 4; ++j) {
-                const unsigned *k = reinterpret_cast<const unsigned *>(ks + (8 * b + g) * P + 16 * j + 2 * t);
-                mma16816(s[b], q[j], k[0], k[4]);
+            for (int j = 0; j < 4; j += 2) {
+                unsigned k[4];  // keys 8b..8b+7: dimensions 16j.., 16j+8.., 16(j+1).., 16(j+1)+8..
+                ldsm4(k, kt + (8 * b + lane % 8) * P + 16 * (j + lane / 16) + 8 * (lane / 8 % 2));
+                mma16816(s[b], q[j], k[0], k[1]);
+                mma16816(s[b], q[j + 1], k[2], k[3]);
             }
         float high[2] = {peak[0], peak[1]};
         for (int b = 0; b < 8; ++b)
@@ -156,11 +184,15 @@ __global__ void __launch_bounds__(128) vision_flash(const B *x, B *out, int n) {
             o[d][1] *= factor[0];
             o[d][2] *= factor[1];
             o[d][3] *= factor[1];
-            for (int j = 0; j < 4; ++j) {
-                const B *v = vs + (16 * j + 2 * t) * P + 8 * d + g;
-                mma16816(o[d], p[j], bf16x2(v[0], v[P]), bf16x2(v[8 * P], v[9 * P]));
-            }
         }
+        for (int d = 0; d < 8; d += 2)
+            for (int j = 0; j < 4; ++j) {
+                unsigned v[4];  // keys 16j.. and 16j+8.. for dimensions 8d.. and 8(d+1)..
+                ldsm4t(v, vt + (16 * j + 8 * (lane / 8 % 2) + lane % 8) * P + 8 * (d + lane / 16));
+                mma16816(o[d], p[j], v[0], v[1]);
+                mma16816(o[d + 1], p[j], v[2], v[3]);
+            }
+        __syncthreads();
     }
     for (int r = 0; r < 2; ++r) {
         sum[r] += __shfl_xor_sync(0xffffffff, sum[r], 1);

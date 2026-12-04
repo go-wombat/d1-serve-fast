@@ -85,9 +85,9 @@ Measured on 2026-12-04 against the Python server on the same device: stock is th
 
 | Box question | Stock | Recipe | Rust |
 |---|---:|---:|---:|
-| 60 thermal frames, 640×512 (413 tokens), median | 399 ms | 191 ms | **134 ms** |
-| 10 frames, 960×576 (633 tokens), median | 606 ms | 398 ms | **224 ms** |
-| 20 frames, 1280×720 (973 tokens), median | 888 ms | 489 ms | **375 ms** |
+| 60 thermal frames, 640×512 (413 tokens), median | 399 ms | 191 ms | **133 ms** |
+| 10 frames, 960×576 (633 tokens), median | 606 ms | 398 ms | **220 ms** |
+| 20 frames, 1280×720 (973 tokens), median | 888 ms | 489 ms | **366 ms** |
 | 52 synthetic crops, 384×384 (237 tokens), median | 233 ms | 117 ms | **70 ms** |
 | Memory used by d1 (MemAvailable before and while serving) | | 5.6 GB | **2.0 GB** |
 
@@ -104,7 +104,7 @@ Changes made for the Orin. They apply to every build; the RTX PRO 2000 has not b
 
 - INT8 projections in CUTLASS with both scales applied in the epilogue ([int8.cu](int8.cu)), in place of cuBLAS INT32 output and a rescaling pass. The values are the same: INT32 sums are exact at these sizes. On the Orin, d1's shapes for a frame ran at about 20 TOPS, against 15.4 for PyTorch's cuBLAS INT8 at 8192³. Tiles are the fastest of six for each shape on the Orin.
 - INT8 activations are rounded to BF16 where the model rounds, after RMSNorm and after SwiGLU. With FP32 there, one crop's presence answer differed from stock.
-- The vision tower's attention uses FlashAttention-2 on BF16 tensor cores ([vision.cu](vision.cu)). For a frame it takes 1.3 ms per layer instead of 10.4 ms with the earlier tiled kernel. On random inputs the outputs stayed within one BF16 step of it.
+- The vision tower's attention uses FlashAttention-2 on BF16 tensor cores ([vision.cu](vision.cu)). For a frame it takes 1.3 ms per layer instead of 10.4 ms with the earlier tiled kernel. On random inputs the outputs stayed within one BF16 step of it. Reading fragments with `ldmatrix` and copying the next tile while the current one is used took a 1280×720 frame from 375 to 366 ms with bit-identical answers.
 - The language layers' attention uses the same scheme for head size 128 with d1's visibility rules and output gate ([text.cu](text.cu)). At 413 tokens a full-attention layer takes 0.52 ms instead of 3.1 ms and a sliding one 0.34 ms instead of 0.85. On random inputs with two packed sequences and question groups, the outputs stayed within one BF16 step of the tiled kernel. A frame went from 144 to 138 ms.
 - Row and elementwise kernels (residual, INT8 rows, vision norm and gate, both convolutions) read and write four or eight BF16 values per access. One value per access ran at about a quarter of the Orin's memory bandwidth. A frame went from 168 to 154 ms, and with the convolutions from 138 to 134 ms.
 - The vision tower's BF16 projections use CUTLASS on the Orin ([bf16.cu](bf16.cu)), four tiles chosen by shape and blocks visited in groups of four for L2 reuse. cuBLAS ran these shapes at 5 to 10 TFLOPS. A frame went from 154 to 148 ms and a crop from 85 to 75 ms. Without cuBLAS the process is about 115 MB smaller.

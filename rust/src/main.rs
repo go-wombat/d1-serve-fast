@@ -93,7 +93,7 @@ fn serve(
                 reply(
                     req,
                     200,
-                    json!({"status":"ok","model":"d1","precision":"FP8","engine":"rust","max_tokens":MAX,"max_batch":4,"image_formats":["jpeg","png","webp"],"question_types":["noul","choice","score","text","number","date","box","boxes"],"max_boxes":boxes::LIMIT}),
+                    json!({"status":"ok","model":"d1","precision":engine.precision(),"engine":"rust","max_tokens":MAX,"max_batch":4,"image_formats":["jpeg","png","webp"],"question_types":["noul","choice","score","text","number","date","box","boxes"],"max_boxes":boxes::LIMIT}),
                     None,
                 );
             } else if req.method() != &Method::Post
@@ -132,8 +132,8 @@ fn serve(
         let ms = start.elapsed().as_secs_f64() * 1000.;
         for (req, (mut value, n)) in clients.into_iter().zip(results) {
             value["runtime_ms"] = json!(ms);
-            value["precision"] = json!("FP8");
-            value["quantization_recipe"] = json!("d1-rust-fp8-e4m3fn-row");
+            value["precision"] = json!(engine.precision());
+            value["quantization_recipe"] = json!(engine.recipe());
             reply(req, 200, value, Some(n));
         }
     }

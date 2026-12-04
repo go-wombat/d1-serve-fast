@@ -6,6 +6,8 @@ services:
     container_name: d1-2b-server
     restart: unless-stopped
     gpus: all
+    environment:
+      D1_NVFP4_MLP: "${D1_NVFP4_MLP:-0}"
     volumes:
       - ./checkpoint/model.safetensors:/models/checkpoint/model.safetensors:ro
       - ./checkpoint/config.json:/models/checkpoint/config.json:ro

@@ -102,6 +102,30 @@ The script packages the binary, dynamic loader and runtime libraries in a scratc
 
 On the desktop, the replacement image was 612 MB versus 6.17 GB previously, excluding checkpoint files. After image and text requests the native process used 529 MiB RSS and 2,664 MiB GPU memory. Container memory also includes the file cache for the mapped checkpoint.
 
+### Optional NVFP4 MLP on RTX PRO 2000
+
+FP8 remains the default. Set `D1_NVFP4_MLP=1` in the worker environment to use NVFP4 for the gate, up and down projections in all 24 layers. With the same image and checkpoint, run:
+
+```sh
+D1_NVFP4_MLP=1 docker compose --project-directory "$MODEL_DIR" -f "$PWD/rust/compose.native.yaml" up -d --no-build d1
+```
+
+Use `0` to switch back. Health and HTTP responses report `FP8+NVFP4` when enabled. Building requires the CUDA 13 cuBLASLt header and library. The loader packs MLP weights directly from BF16. Activations pass through the existing rowwise FP8 conversion before packing. Each group of 16 gets an E4M3 scale. Following [Four Over Six](https://arxiv.org/abs/2512.02010), the kernel tries peak divisors 4 and 6 and keeps the lower squared reconstruction error. [cuBLASLt](https://docs.nvidia.com/cuda/cublas/index.html) runs the block-scaled products inside the CUDA graph.
+
+| One local HTTP client | FP8 | FP8 + NVFP4 MLP |
+|---|---:|---:|
+| Warm median | 7.072 ms | 5.446 ms |
+| Warm p95 | 8.880 ms | 6.809 ms |
+| GPU process memory after text fixtures | 2,250 MiB | 1,840 MiB |
+| Short PII labels correct | 116/116 | 116/116 |
+| Decisions differing from FP8 on 1,050 borderline texts | 0 | 70 |
+
+The same short workload described below supplied 108 warm timings per mode. Memory was sampled before the 8,192-token check, which passed in both modes. The borderline set has no ground truth. At a 0.5 threshold, 6.7% of decisions changed. Absolute probability drift had median 0.0417 and p95 0.1370. The percentage fixture moved from 14.17 to 30.71 on a stated 30 percent. These results cover text only.
+
+A CUPTI trace of one warm 80-row pass attributed 6.00 of 6.72 ms of kernel time to projections, including 4.56 ms in the MLP. A gate/up-only NVFP4 prototype took 5.85 ms and changed 55 borderline decisions. Reducing the FP8 CUTLASS K tile from 128 to 64 slowed the short median from 7.06 to 7.15 ms. Neither variant is shipped.
+
+Short inputs already divisible by 16 now avoid an extra 16 rows. On 27 aligned 64-token requests the warm median fell from 7.12 to 6.84 ms. Across the full short set the FP8 median was effectively unchanged. All 1,166 FP8 probabilities matched the preceding build exactly.
+
 ### HTTP results on RTX PRO 2000
 
 #### Coordinate checks

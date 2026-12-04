@@ -15,6 +15,23 @@ type P = *mut c_void;
 pub const MAX: usize = 8192;
 pub const MAX_LOGITS: usize = 262144;
 extern "C" {
+    fn cublasLtCreate(handle: *mut P) -> i32;
+    fn cublasLtDestroy(handle: P) -> i32;
+    fn pack_weight4(src: P, dst: P, rows: i32, k: i32, total: i32, offset: i32) -> i32;
+    fn project4(
+        handle: P,
+        m: i32,
+        n: i32,
+        k: i32,
+        x: P,
+        sc: P,
+        w: P,
+        y: P,
+        packed: P,
+        work: P,
+        bytes: usize,
+        stream: P,
+    ) -> i32;
     fn cudaStreamCreateWithFlags(s: *mut P, flags: u32) -> i32;
     fn cudaStreamDestroy(s: P) -> i32;
     fn cudaStreamBeginCapture(s: P, mode: i32) -> i32;
@@ -32,7 +49,7 @@ extern "C" {
 }
 #[track_caller]
 fn check(status: i32) {
-    assert_eq!(status, 0, "CUDA or CUTLASS failure");
+    assert_eq!(status, 0, "GPU operation failed");
 }
 struct Device(P);
 impl Device {
@@ -62,6 +79,19 @@ impl File {
         let p = unsafe { gpu::weights_upload(self.0, key.as_ptr(), shape.as_ptr(), shape.len()) };
         assert!(!p.is_null(), "cannot load {name}");
         Device(p)
+    }
+    fn mlp4(&self, prefix: &str, names: &[&str], n: i32, k: i32) -> Matrix {
+        // Two values per byte and one scale per group of 16.
+        let data = Device::new((n * k * 9 / 16) as usize);
+        let rows = n / names.len() as i32;
+        for (i, name) in names.iter().enumerate() {
+            let w = self.tensor(&format!("{prefix}.{name}"), &[rows as usize, k as usize]);
+            unsafe {
+                check(pack_weight4(w.0, data.0, rows, k, n, i as i32 * rows));
+                check(cudaStreamSynchronize(null_mut()));
+            }
+        }
+        Matrix { data, n, k }
     }
     fn matrix(&self, prefix: &str, names: &[&str], n: i32, k: i32) -> Matrix {
         let keys: Vec<_> = names
@@ -100,10 +130,17 @@ struct Block {
     norms: [Device; 4],
 }
 impl Block {
-    fn load(f: &File, i: usize, kind: &str) -> Self {
+    fn load(f: &File, i: usize, kind: &str, nvfp4: bool) -> Self {
         let prefix = format!("layers.{i}");
         let weight = |name: &str, shape: &[usize]| f.tensor(&format!("{prefix}.{name}"), shape);
         let mat = |names: &[&str], n, k| f.matrix(&prefix, names, n, k);
+        let mlp = |names: &[&str], n, k| {
+            if nvfp4 {
+                f.mlp4(&prefix, names, n, k)
+            } else {
+                mat(names, n, k)
+            }
+        };
         let (mix, input, output) = match kind {
             "conv" => (
                 Mixer::Conv(weight("conv.conv", &[2048, 1, 7])),
@@ -134,8 +171,8 @@ impl Block {
             mix,
             input,
             output,
-            up: mat(&["feed_forward.w1", "feed_forward.w3"], 15360, 2048),
-            down: mat(&["feed_forward.w2"], 2048, 7680),
+            up: mlp(&["feed_forward.w1", "feed_forward.w3"], 15360, 2048),
+            down: mlp(&["feed_forward.w2"], 2048, 7680),
             norms: [
                 "operator_norm",
                 "post_operator_norm",
@@ -143,6 +180,30 @@ impl Block {
                 "post_ffn_norm",
             ]
             .map(|n| weight(n, &[2048])),
+        }
+    }
+}
+
+struct Nvfp4 {
+    handle: P,
+    packed: Device,
+}
+impl Nvfp4 {
+    const WORK: usize = 32 << 20;
+    fn new() -> Self {
+        let mut handle = null_mut();
+        unsafe { check(cublasLtCreate(&mut handle)) };
+        // The largest MLP input is 7680 wide. MAX is a multiple of the 128-row scale tile.
+        Self {
+            handle,
+            packed: Device::new(MAX * 7680 * 9 / 16),
+        }
+    }
+}
+impl Drop for Nvfp4 {
+    fn drop(&mut self) {
+        unsafe {
+            cublasLtDestroy(self.handle);
         }
     }
 }
@@ -164,6 +225,7 @@ pub struct Engine {
     q: Device,
     scale: Device,
     scratch: Device,
+    nvfp4: Option<Nvfp4>,
     logits: Device,
 }
 impl Drop for Engine {
@@ -179,7 +241,22 @@ impl Drop for Engine {
     }
 }
 impl Engine {
+    pub fn precision(&self) -> &'static str {
+        if self.nvfp4.is_some() {
+            "FP8+NVFP4"
+        } else {
+            "FP8"
+        }
+    }
+    pub fn recipe(&self) -> &'static str {
+        if self.nvfp4.is_some() {
+            "d1-rust-fp8-row-nvfp4-mlp-4over6"
+        } else {
+            "d1-rust-fp8-e4m3fn-row"
+        }
+    }
     pub fn load(dir: &Path) -> Self {
+        let nvfp4 = std::env::var("D1_NVFP4_MLP").as_deref() == Ok("1");
         let config: Value =
             serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
         let cfg = &config["text_config"];
@@ -200,7 +277,7 @@ impl Engine {
             .iter()
             .enumerate()
             .map(|(i, k)| {
-                let layer = Block::load(&f, i, k.as_str().unwrap());
+                let layer = Block::load(&f, i, k.as_str().unwrap(), nvfp4);
                 unsafe { gpu::discard_pages(f.0) };
                 layer
             })
@@ -222,7 +299,8 @@ impl Engine {
             tmp: Device::new(512 * 2048 * 2),
             q: Device::new(512 * 7680),
             scale: Device::new(512 * 4),
-            scratch: Device::new(1 << 20),
+            scratch: Device::new(if nvfp4 { Nvfp4::WORK } else { 1 << 20 }),
+            nvfp4: nvfp4.then(Nvfp4::new),
             logits: Device::new(MAX_LOGITS * 4),
         }
     }
@@ -246,6 +324,26 @@ impl Engine {
                 s,
             ));
         };
+        let mlp = |w: &Matrix, out| {
+            if let Some(fp4) = &self.nvfp4 {
+                check(project4(
+                    fp4.handle,
+                    m,
+                    w.n,
+                    w.k,
+                    q,
+                    sc,
+                    w.data.0,
+                    out,
+                    fp4.packed.0,
+                    self.scratch.0,
+                    Nvfp4::WORK,
+                    s,
+                ));
+            } else {
+                mm(w, out);
+            }
+        };
         if embed {
             text_embed(m, self.ids.0, self.table.0, h, s);
         }
@@ -262,9 +360,9 @@ impl Engine {
             mm(&l.output, tmp);
             text_residual(m, h, tmp, l.norms[1].0, s);
             convert(h, l.norms[2].0);
-            mm(&l.up, wide);
+            mlp(&l.up, wide);
             text_swiglu(m, wide, q, sc, s);
-            mm(&l.down, tmp);
+            mlp(&l.down, tmp);
             text_residual(m, h, tmp, l.norms[3].0, s);
         }
         text_readout(
@@ -310,7 +408,7 @@ impl Engine {
         let count: usize = seqs.iter().map(|s| s.reads.len()).sum();
         assert!((1..=MAX).contains(&len) && (1..=MAX_LOGITS).contains(&count));
         let m = if len < 512 {
-            ((len / 16 + 1) * 16).max(48)
+            (len.div_ceil(16) * 16).max(48)
         } else {
             len.div_ceil(128) * 128
         };

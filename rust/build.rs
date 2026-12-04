@@ -11,7 +11,8 @@ fn main() {
     println!("cargo:rerun-if-changed=swiglu.cu");
     let mut sources = vec!["projections.cu"];
     if env::var_os("CARGO_FEATURE_NATIVE").is_some() {
-        sources.push("text.cu");
+        sources.extend(["text.cu", "nvfp4.cu"]);
+        println!("cargo:rerun-if-changed=nvfp4.cu");
         println!("cargo:rerun-if-changed=vision.cu");
     }
     for source in sources {
@@ -37,6 +38,7 @@ fn main() {
     }
     if env::var_os("CARGO_FEATURE_NATIVE").is_some() {
         println!("cargo:rustc-link-arg=-l:libcublas.so.13");
+        println!("cargo:rustc-link-arg=-l:libcublasLt.so.13");
     }
     println!("cargo:rustc-link-arg=-l:libcudart.so.13");
     println!("cargo:rustc-link-arg=-lstdc++");

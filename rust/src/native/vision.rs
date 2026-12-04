@@ -8,6 +8,8 @@ extern "C" {
     fn vision_attention(n: i32, w: i32, x: P, qg: P, kg: P, out: P, s: P);
     fn vision_silu(n: i32, gate: P, up: P, s: P);
     fn vision_project(n: i32, x: P, bias: P, width: i32, gelu: bool, s: P);
+    #[cfg(d1_orin)]
+    fn bf16_mm(m: i32, n: i32, k: i32, x: P, w: P, out: P, stride: i32, add: bool, s: P) -> i32;
 }
 
 pub struct Picture {
@@ -141,15 +143,23 @@ pub(super) struct Vision {
 }
 impl Drop for Vision {
     fn drop(&mut self) {
-        unsafe { blas_close(self.handle) }
+        if !self.handle.is_null() {
+            unsafe { blas_close(self.handle) }
+        }
     }
 }
 impl Vision {
     pub(super) fn load(path: &CString, stream: P, n: usize) -> Self {
         let f = File(unsafe { gpu::weights_open(path.as_ptr()) });
         assert!(!f.0.is_null(), "cannot open vision checkpoint");
-        let mut handle = null_mut();
-        unsafe { check(blas_open(&mut handle, stream)) }
+        // The Orin build multiplies in CUTLASS (bf16.cu) and does not load cuBLAS.
+        let handle = if cfg!(d1_orin) {
+            null_mut()
+        } else {
+            let mut handle = null_mut();
+            unsafe { check(blas_open(&mut handle, stream)) };
+            handle
+        };
         let tower = |name: &str, shape: &[usize]| {
             f.named(&format!("model.vision_tower.{name}.weight"), shape)
         };
@@ -220,7 +230,11 @@ impl Vision {
             self.work.b.0,
         );
         let mm = |m, n, k, input, w: &Device, out, stride, add| {
-            check(blas_mm(self.handle, m, n, k, input, w.0, out, stride, add))
+            #[cfg(d1_orin)]
+            let rc = bf16_mm(m, n, k, input, w.0, out, stride, add, self.stream);
+            #[cfg(not(d1_orin))]
+            let rc = blas_mm(self.handle, m, n, k, input, w.0, out, stride, add);
+            check(rc)
         };
         check(cudaMemcpyAsync(
             rgb,

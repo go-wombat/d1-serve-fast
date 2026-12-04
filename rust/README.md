@@ -73,7 +73,7 @@ Each question set shares the state prefix. The checkpoint sets the number of que
 
 ### Jetson Orin Nano
 
-The same worker runs on a Jetson Orin Nano 8 GB (SM87, JetPack 6, L4T R36.4, CUDA 12.6) with INT8 language projections and the BF16 vision encoder. Build on the device with Rust 1.88 and CUTLASS 4.3.3. `D1_ARCH=sm87` compiles for SM87 alone, links the CUDA 12 libraries and replaces the SM120a FP8 and NVFP4 units with stubs that fail if called.
+The same worker runs on a Jetson Orin Nano 8 GB (SM87, JetPack 6, L4T R36.4, CUDA 12.6) with INT8 language projections and the BF16 vision encoder. Build on the device with Rust 1.88 and CUTLASS 4.3.3. `D1_ARCH=sm87` compiles for SM87 alone, links the CUDA 12 libraries, multiplies the vision tower in CUTLASS instead of cuBLAS and replaces the SM120a FP8 and NVFP4 units with stubs that fail if called.
 
 ```sh
 export CUTLASS=/path/to/cutlass-4.3.3 D1_ARCH=sm87 PATH="/usr/local/cuda/bin:$PATH"
@@ -85,17 +85,17 @@ Measured on 2026-12-04 against the Python server on the same device: stock is th
 
 | Box question | Stock | Recipe | Rust |
 |---|---:|---:|---:|
-| 60 thermal frames, 640×512 (413 tokens), median | 399 ms | 191 ms | **154 ms** |
-| 52 synthetic crops, 384×384 (237 tokens), median | 233 ms | 117 ms | **85 ms** |
-| Memory used by d1 (MemAvailable before and while serving) | | 5.6 GB | **2.7 GB** |
+| 60 thermal frames, 640×512 (413 tokens), median | 399 ms | 191 ms | **144 ms** |
+| 52 synthetic crops, 384×384 (237 tokens), median | 233 ms | 117 ms | **73 ms** |
+| Memory used by d1 (MemAvailable before and while serving) | | 5.6 GB | **2.0 GB** |
 
 | 52 synthetic crops with true boxes | Stock | Recipe | Rust |
 |---|---:|---:|---:|
-| IoU with the true box | 0.557 | 0.560 | 0.558 |
+| IoU with the true box | 0.557 | 0.560 | 0.559 |
 | Presence answers differing from stock | | 0 | 0 |
-| IoU with stock where both found the object (lowest) | | 0.969 (0.880) | 0.967 (0.885) |
+| IoU with stock where both found the object (lowest) | | 0.969 (0.880) | 0.974 (0.919) |
 
-On the 90 frames, the Rust worker's presence answer differed from stock on one, as the recipe's did, with IoU 0.975 against stock where both found the object.
+On the 90 frames, the Rust worker's presence answer differed from stock on two where stock's own probability was 0.52 and 0.49; the recipe's differed on the first. Where both found the object, IoU against stock was 0.982.
 
 Changes made for the Orin. They apply to every build; the RTX PRO 2000 has not been measured again since:
 
@@ -103,6 +103,7 @@ Changes made for the Orin. They apply to every build; the RTX PRO 2000 has not b
 - INT8 activations are rounded to BF16 where the model rounds, after RMSNorm and after SwiGLU. With FP32 there, one crop's presence answer differed from stock.
 - The vision tower's attention uses FlashAttention-2 on BF16 tensor cores ([vision.cu](vision.cu)). For a frame it takes 1.3 ms per layer instead of 10.4 ms with `attend<true>`. On random inputs the outputs stayed within one BF16 step of `attend<true>`.
 - The residual, INT8 row, vision norm and vision gate kernels read and write eight (vision norm four) BF16 values per access. One value per access ran at about a quarter of the Orin's memory bandwidth. A frame went from 168 to 154 ms.
+- The vision tower's BF16 projections use CUTLASS on the Orin ([bf16.cu](bf16.cu)), four tiles chosen by shape and blocks visited in groups of four for L2 reuse. cuBLAS ran these shapes at 5 to 10 TFLOPS. A frame went from 154 to 148 ms and a crop from 85 to 75 ms. Without cuBLAS the process is about 115 MB smaller.
 - The loader drops the checkpoint's pages from the file cache with `posix_fadvise`, not only from the mapping. On the Jetson the cache shares memory with the GPU: while it held the checkpoint, a 32 MB CUDA allocation failed with 4.5 GB available.
 
 Loading takes about 46 s: the Orin's CPU quantizes the weights.

@@ -21,10 +21,9 @@ fn main() {
     let mut sources = vec![if orin { "sm120_stubs.cu" } else { "projections.cu" }];
     if env::var_os("CARGO_FEATURE_NATIVE").is_some() {
         sources.extend(["text.cu", "int8.cu"]);
-        if !orin {
-            sources.push("nvfp4.cu");
-        }
+        sources.push(if orin { "bf16.cu" } else { "nvfp4.cu" });
         println!("cargo:rerun-if-changed=int8.cu");
+        println!("cargo:rerun-if-changed=bf16.cu");
         println!("cargo:rerun-if-changed=sm120_stubs.cu");
         println!("cargo:rerun-if-changed=nvfp4.cu");
         println!("cargo:rerun-if-changed=vision.cu");

@@ -303,12 +303,13 @@ impl Drop for Engine {
 }
 impl Engine {
     // D1_VISION_INT8 picks the vision tower's INT8 projections: 1 for all, 0 for none, or a comma-separated list of
-    // groups among in, qkv, out, gateup and down. SM120 quantizes all of them by default and the Orin build its MLP.
+    // groups among in, qkv, out, gateup and down. SM80, SM86, SM89 and SM120 quantize all of them by default (pictures
+    // 10-25% faster on an A100, A40 and RTX 4090; no gain on an H100), the Orin build its MLP.
     pub fn vision_int8(&self) -> String {
         std::env::var("D1_VISION_INT8").unwrap_or_else(|_| {
             if cfg!(d1_orin) {
                 "gateup,down".into()
-            } else if self.sm == 120 && self.precision != Precision::Bf16 {
+            } else if matches!(self.sm, 80 | 86 | 89 | 120) && self.precision != Precision::Bf16 {
                 "1".into()
             } else {
                 "0".into()

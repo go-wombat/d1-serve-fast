@@ -7,6 +7,8 @@ edition = "2021"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+regex = { version = "1", optional = true }
+unicode-normalization-alignments = { version = "0.1", optional = true }
 memmap2 = "0.9"
 safetensors = { version = "0.6", default-features = false, features = ["std"] }
 serde_json = { version = "1", features = ["preserve_order"], optional = true }
@@ -21,4 +23,4 @@ required-features = ["native"]
 [features]
 cuda = []
 sm120 = ["cuda"]
-native = ["sm120", "dep:serde_json", "dep:tokenizers", "dep:tiny_http"]
+native = ["sm120", "dep:regex", "dep:unicode-normalization-alignments", "dep:serde_json", "dep:tokenizers", "dep:tiny_http"]

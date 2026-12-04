@@ -10,14 +10,21 @@ pub struct Prompt {
     calibration: Value,
     yes_no: Vec<Vec<u32>>,
     set_size: usize,
+    numeric_tokens: bool,
 }
 pub struct Request {
     pub sequences: Vec<Sequence>,
     questions: Vec<(String, Question)>,
     state: String,
+    paths: Vec<(usize, usize, String)>,
     positions: Vec<(u32, usize, usize)>,
 }
+fn reads_span(kind: &str) -> bool {
+    matches!(kind, "text" | "date" | "number")
+}
 struct Question {
+    grid: Vec<f64>,
+    unit: Option<String>,
     kind: String,
     labels: Vec<String>,
     groups: Vec<Vec<u32>>,
@@ -41,13 +48,15 @@ impl Prompt {
             serde_json::from_slice(&fs::read(dir.join(file)).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())
         };
-        let set_size = read("config.json")?["d1_set_size"].as_u64().unwrap_or(4) as usize;
+        let config = read("config.json")?;
+        let set_size = config["d1_set_size"].as_u64().unwrap_or(4) as usize;
         let mut p = Self {
             tokenizer,
             specials,
             calibration: read("calibration.json")?,
             yes_no: vec![],
             set_size: set_size.max(1),
+            numeric_tokens: config["d1_numbers"] == true,
         };
         for words in [["yes", "Yes", "YES"], ["no", "No", "NO"]] {
             let ids: Vec<_> = words.iter().filter_map(|s| p.single(s)).collect();
@@ -75,6 +84,35 @@ impl Prompt {
             _ => None,
         }
     }
+    fn ids(&self, label: &str, id: u32) -> Vec<u32> {
+        let mut ids = vec![id];
+        if let Some(extra) = self.single(&format!(" {label}")) {
+            if extra != id {
+                ids.push(extra)
+            }
+        }
+        ids
+    }
+    fn aliases(&self) -> impl FnMut(String) -> Result<(String, Vec<u32>)> + '_ {
+        let mut used = std::collections::HashSet::new();
+        let mut fallback = (b'A'..=b'Z')
+            .map(|x| (x as char).to_string())
+            .chain((0..100).map(|i| format!("{i:02}")))
+            .chain((b'a'..=b'z').map(|x| (x as char).to_string()))
+            .chain((0..200).map(|i| format!("#{i}")))
+            .chain((26..702).map(code));
+        move |preferred| {
+            let (alias, id) = std::iter::once(preferred)
+                .chain(&mut fallback)
+                .find_map(|s| {
+                    let id = self.single(&s)?;
+                    used.insert(id).then_some((s, id))
+                })
+                .ok_or("Too many choices")?;
+            let ids = self.ids(&alias, id);
+            Ok((alias, ids))
+        }
+    }
     fn question(&self, q: &Value) -> Result<(Question, String)> {
         let instruction = q["instructions"]
             .as_str()
@@ -83,10 +121,88 @@ impl Prompt {
         let c = &q["criteria"];
         let multiple = q["multiple"].as_bool().unwrap_or(false);
         let mut kind = q["type"].as_str().unwrap_or("choice").to_owned();
+        let unit = match &q["unit"] {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            _ => return Err("Expected a string unit".into()),
+        };
+        let mut grid = vec![];
+        if q.get("range").is_some() {
+            if kind != "number" || multiple {
+                return Err("Only number estimates accept range".into());
+            }
+            kind = "estimate".into();
+        } else if q.get("step").is_some() {
+            return Err("step requires range".into());
+        }
         let mut labels = vec![];
         let mut groups = vec![];
         let mut body = instruction.to_owned();
         let bucket = match kind.as_str() {
+            "estimate" => {
+                let bounds = q["range"]
+                    .as_array()
+                    .filter(|v| v.len() == 2)
+                    .ok_or("Expected [low, high]")?;
+                let low = bounds[0].as_f64().ok_or("Invalid low")?;
+                let high = bounds[1].as_f64().ok_or("Invalid high")?;
+                let width = high - low;
+                if !width.is_finite() || width <= 0. {
+                    return Err("Expected increasing finite bounds".into());
+                }
+                let n = if let Some(step) = q.get("step") {
+                    let k = width / step.as_f64().ok_or("Invalid step")?;
+                    if !k.is_finite() || k < 0.5 || (k - k.round()).abs() > 1e-9 * k {
+                        return Err("Positive step must divide range".into());
+                    }
+                    k.round().min(127.) as usize + 1
+                } else {
+                    128
+                };
+                let step = width / (n - 1) as f64;
+                grid = (0..n - 1)
+                    .map(|i| low + i as f64 * step)
+                    .chain([high])
+                    .collect();
+                let numbers = grid
+                    .iter()
+                    .map(|&v| {
+                        if (v - v.round_ties_even()).abs() > 1e-6_f64.max(v.abs() * 1e-9) {
+                            return None;
+                        }
+                        let label = format!("{:.0}", v.round_ties_even() + 0.);
+                        Some(self.ids(&label, self.single(&label)?))
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let suffix = unit.as_ref().map(|s| format!(" {s}")).unwrap_or_default();
+                body += &format!(
+                    "\n\nEstimate from {} to {}{suffix}",
+                    general(low),
+                    general(high)
+                );
+                if let Some(ids) = numbers.filter(|_| self.numeric_tokens) {
+                    groups = ids;
+                    body += &format!(
+                        ", in steps of {}. Reply with the number only.",
+                        general(step)
+                    );
+                } else {
+                    let mut aliases = self.aliases();
+                    for i in 0..n {
+                        let (label, ids) = if n <= 10 {
+                            let digit = i.to_string();
+                            let id = self.single(&digit).ok_or("Missing digit token")?;
+                            (digit, vec![id])
+                        } else {
+                            aliases(code(i))?
+                        };
+                        labels.push(label);
+                        groups.push(ids);
+                    }
+                    body+=&format!(" on {n} equally spaced values, step {}: {} is {}, {} is {}. Reply with the code only.",general(step),labels[0],general(low),labels[n-1],general(high));
+                }
+                choice_bucket(n).into()
+            }
             "noul" if !multiple => {
                 if !c.is_null() && !c.is_object() {
                     return Err("Expected yes/no criteria".into());
@@ -129,13 +245,7 @@ impl Prompt {
                     s.trim().chars().count() == 1 && s.trim().chars().all(char::is_alphabetic)
                 });
                 body += "\n\nOptions:";
-                let mut used = std::collections::HashSet::new();
-                let mut fallback = (b'A'..=b'Z')
-                    .map(|x| (x as char).to_string())
-                    .chain((0..100).map(|i| format!("{i:02}")))
-                    .chain((b'a'..=b'z').map(|x| (x as char).to_string()))
-                    .chain((0..200).map(|i| format!("#{i}")))
-                    .chain((26..702).map(code));
+                let mut aliases = self.aliases();
                 for (i, (name, desc)) in options.iter().enumerate() {
                     if !desc.is_null() && !desc.is_string() {
                         return Err("Expected a string or null choice description".into());
@@ -149,24 +259,12 @@ impl Prompt {
                         } else {
                             code(i)
                         };
-                        let (alias, id) = std::iter::once(preferred)
-                            .chain(&mut fallback)
-                            .find_map(|s| {
-                                let id = self.single(&s)?;
-                                used.insert(id).then_some((s, id))
-                            })
-                            .ok_or("Too many choices")?;
+                        let (alias, ids) = aliases(preferred)?;
                         body += &format!(
                             "\n{alias} {}",
                             desc.map(str::to_owned)
                                 .unwrap_or_else(|| name.replace('_', " "))
                         );
-                        let mut ids = vec![id];
-                        if let Some(extra) = self.single(&format!(" {alias}")) {
-                            if extra != id {
-                                ids.push(extra)
-                            }
-                        }
                         groups.push(ids);
                     }
                 }
@@ -177,21 +275,27 @@ impl Prompt {
                 } else {
                     body += "\n\nReply with the option code only.";
                 }
-                match labels.len() {
-                    1..=3 => "choice:small",
-                    4..=8 => "choice:mid",
-                    9..=26 => "choice:large",
-                    _ => "choice:inventory",
-                }
-                .into()
+                choice_bucket(labels.len()).into()
             }
-            "text" if !multiple => {
-                body += "\n\nRead the text from the state, or nothing if it is absent.";
+            "text" | "date" | "number" if !multiple => {
+                let suffix = unit
+                    .as_deref()
+                    .filter(|s| kind == "number" && !s.is_empty())
+                    .map(|s| format!(" (unit: {s})"))
+                    .unwrap_or_default();
+                body += &format!(
+                    "\n\nRead the {kind}{suffix} from the state, or nothing if it is absent."
+                );
                 "text".into()
             }
-            _ => return Err("Native text supports noul, choice, score and text".into()),
+            _ => {
+                return Err(
+                    "Native text supports noul, choice, score, text, number and date".into(),
+                )
+            }
         };
-        let temperature = if multiple {
+        // Typed estimates use raw logits and the inverse quantile table.
+        let temperature = if multiple || kind == "estimate" {
             1.0
         } else {
             self.calibration["temperatures"][&bucket]
@@ -201,6 +305,8 @@ impl Prompt {
         };
         Ok((
             Question {
+                grid,
+                unit,
                 kind,
                 labels,
                 groups,
@@ -233,18 +339,21 @@ impl Prompt {
         let mut prefix = "<|startoftext|><|im_start|>user\n".to_owned();
         let state_start = prefix.len();
         let mut positions = vec![(0, 0, 0)];
-        let extract = qs.values().any(|q| q["type"] == "text");
-        if extract && !v["state"].is_string() {
-            return Err("Text extraction requires a string state".into());
-        }
-        let state = v["state"].as_str().unwrap_or_default();
+        let extract = qs
+            .values()
+            .any(|q| q.get("range").is_none() && reads_span(q["type"].as_str().unwrap_or("")));
+        let state = match &v["state"] {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            other => serde_json::to_string_pretty(other).map_err(|e| e.to_string())?,
+        };
+        let paths = if extract && !v["state"].is_string() {
+            crate::values::paths(&v["state"], &state)
+        } else {
+            vec![]
+        };
         if !header.is_empty() {
-            let state = &v["state"];
-            let text = state
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| serde_json::to_string_pretty(state).unwrap());
-            prefix += &format!("{}\n\n\n{header}", self.plain(&text));
+            prefix += &format!("{}\n\n\n{header}", self.plain(&state))
         }
         let mut sequences = vec![];
         let mut questions = vec![];
@@ -257,7 +366,7 @@ impl Prompt {
             let seq = sequences.last_mut().unwrap();
             let mut markers = vec![];
             let head = if first { prefix.as_str() } else { header };
-            if question.kind == "text" {
+            if reads_span(&question.kind) {
                 suffix += "start:";
                 markers.push(head.len() + suffix.len() - 1);
                 suffix += "\nend:";
@@ -297,7 +406,7 @@ impl Prompt {
             if i == 0 && extract {
                 // Tokenizer offsets are bytes in the escaped prompt. Map inserted
                 // zero-width separators back to the caller's original text.
-                let escaped = self.plain(state);
+                let escaped = self.plain(&state);
                 let mut original = 0;
                 let mut boundaries = vec![0; escaped.len() + 1];
                 for (at, ch) in escaped.char_indices() {
@@ -331,7 +440,7 @@ impl Prompt {
                 slots.push(enc.len() - 1)
             }
             for slot in slots {
-                if question.kind == "text" {
+                if reads_span(&question.kind) {
                     seq.reads.extend(
                         positions
                             .iter()
@@ -352,7 +461,8 @@ impl Prompt {
         Ok(Request {
             sequences,
             questions,
-            state: state.to_owned(),
+            state,
+            paths,
             positions,
         })
     }
@@ -361,10 +471,10 @@ impl Prompt {
         let mut answers = Map::new();
         let mut scores = scores.iter();
         for (name, q) in &req.questions {
-            if q.kind == "text" {
+            if reads_span(&q.kind) {
                 let n = req.positions.len();
                 let (a, b) = scores.as_slice()[..2 * n].split_at(n);
-                answers.insert(name.clone(), self.extract(req, a, b));
+                answers.insert(name.clone(), self.extract(req, q, a, b));
                 scores = scores.as_slice()[2 * n..].iter();
                 continue;
             }
@@ -404,6 +514,21 @@ impl Prompt {
                 let p = distribution();
                 let best = (1..p.len()).fold(0, |a, b| if p[b] > p[a] { b } else { a });
                 match q.kind.as_str() {
+                    "estimate" => {
+                        let quantile = |share| {
+                            let level = self.interpolate("estimate", share, true);
+                            let mut mass = 0.;
+                            let i = p
+                                .iter()
+                                .position(|v| {
+                                    mass += v;
+                                    mass >= level
+                                })
+                                .unwrap_or(p.len() - 1);
+                            q.grid[i]
+                        };
+                        json!({"type":"number","number":quantile(0.5),"interval":[quantile(0.1),quantile(0.9)],"unit":q.unit})
+                    }
                     "noul" => json!({"type":"noul","noul":p[0]}),
                     "choice" => {
                         let probs: Map<_, _> = q
@@ -443,18 +568,71 @@ impl Prompt {
         let count: usize = req.sequences.iter().map(|s| s.tokens.len()).sum();
         json!({"answers":answers,"usage":{"input_tokens":count,"output_tokens":0}})
     }
-    fn extract(&self, req: &Request, start: &[f32], end: &[f32]) -> Value {
+    fn extract(&self, req: &Request, q: &Question, start: &[f32], end: &[f32]) -> Value {
         let peak = start.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mass: f64 = start.iter().map(|&v| f64::from(v - peak).exp()).sum();
         let raw = 1. - f64::from(start[0] - peak).exp() / mass;
-        let found = self.calibrate("found:text", raw);
+        let found = self.calibrate(&format!("found:{}", q.kind), raw);
+        let mut result = json!({"type":q.kind,"text":null,"span":null,"found":found});
+        let span = self.span(
+            req,
+            start,
+            end,
+            if q.kind == "text" { 512 } else { 32 },
+            raw,
+            found,
+        );
+        if let Some((mut a, mut b)) = span {
+            let mut hits = req.paths.iter().filter(|(lo, hi, _)| *lo < b && a < *hi);
+            let first = hits.next();
+            let text = if let (Some((lo, hi, path)), None) = (first, hits.next()) {
+                a = a.max(*lo);
+                b = b.min(*hi);
+                result["path"] = json!(path);
+                let slice = &req.state[a..b];
+                serde_json::from_str::<String>(&format!("\"{slice}\""))
+                    .unwrap_or_else(|_| slice.into())
+            } else {
+                req.state[a..b].to_owned()
+            };
+            let begin = req.state[..a].chars().count();
+            result["text"] = json!(text);
+            result["span"] = json!([begin, begin + req.state[a..b].chars().count()]);
+        }
+        let text = result["text"].as_str().map(str::to_owned);
+        let text = text.as_deref();
+        match q.kind.as_str() {
+            "date" => result["date"] = json!(text.and_then(|s| crate::values::date(s, &req.state))),
+            "number" => {
+                result["unit"] = json!(q
+                    .unit
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| text.and_then(crate::values::unit)));
+                result["number"] = text
+                    .and_then(|s| crate::values::number(s, &req.state, q.unit.as_deref()))
+                    .unwrap_or(Value::Null);
+            }
+            _ => (),
+        }
+        result
+    }
+    fn span(
+        &self,
+        req: &Request,
+        start: &[f32],
+        end: &[f32],
+        cap: u32,
+        raw: f64,
+        found: f64,
+    ) -> Option<(usize, usize)> {
         if raw < 0.5 || found < 0.5 || start.len() == 1 {
-            return json!({"type":"text","text":null,"span":null,"found":found});
+            return None;
         }
         let mut best = (f32::NEG_INFINITY, 0, 0);
         for i in 1..start.len() {
             for j in i..start.len() {
-                if req.positions[j].0 - req.positions[i].0 >= 512 {
+                if req.positions[j].0 - req.positions[i].0 >= cap {
                     break;
                 }
                 let score = start[i] + end[j];
@@ -464,18 +642,20 @@ impl Prompt {
             }
         }
         let raw = &req.state[best.1..best.2];
-        let text = raw.trim();
-        let begin = req.state[..best.1].chars().count()
-            + raw.chars().take_while(|c| c.is_whitespace()).count();
-        json!({"type":"text","text":text,"span":[begin,begin+text.chars().count()],"found":found})
+        let a = best.1 + raw.len() - raw.trim_start().len();
+        Some((a, a + raw.trim().len()))
     }
     fn calibrate(&self, name: &str, p: f64) -> f64 {
+        self.interpolate(name, p, false)
+    }
+    fn interpolate(&self, name: &str, p: f64, inverse: bool) -> f64 {
         let Some(knots) = self.calibration["tables"][name].as_array() else {
             return p;
         };
         let mut prev = None;
         for knot in knots {
-            let (x, y) = (knot[0].as_f64().unwrap(), knot[1].as_f64().unwrap());
+            let i = inverse as usize;
+            let (x, y) = (knot[i].as_f64().unwrap(), knot[1 - i].as_f64().unwrap());
             if p <= x {
                 return prev.map_or(y, |(a, b): (f64, f64)| b + (p - a) * (y - b) / (x - a));
             }
@@ -497,4 +677,28 @@ fn code(i: usize) -> String {
         (b'A' + (j / 26) as u8) as char,
         (b'A' + (j % 26) as u8) as char
     )
+}
+
+fn choice_bucket(n: usize) -> &'static str {
+    match n {
+        0..=3 => "choice:small",
+        4..=8 => "choice:mid",
+        9..=26 => "choice:large",
+        _ => "choice:inventory",
+    }
+}
+// Match the checkpoint's six-significant-digit general format in estimate prompts.
+fn general(v: f64) -> String {
+    let scientific = format!("{v:.5e}");
+    let (m, e) = scientific.split_once('e').unwrap();
+    let e: i32 = e.parse().unwrap();
+    if !(-4..6).contains(&e) {
+        return format!("{}e{e:+03}", m.trim_end_matches('0').trim_end_matches('.'));
+    }
+    let fixed = format!("{v:.prec$}", prec = (5 - e) as usize);
+    if fixed.contains('.') {
+        fixed.trim_end_matches('0').trim_end_matches('.').into()
+    } else {
+        fixed
+    }
 }

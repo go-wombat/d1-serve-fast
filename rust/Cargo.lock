@@ -125,10 +125,12 @@ name = "d1_rows"
 version = "0.1.0"
 dependencies = [
  "memmap2",
+ "regex",
  "safetensors",
  "serde_json",
  "tiny_http",
  "tokenizers",
+ "unicode-normalization-alignments",
 ]
 
 [[package]]

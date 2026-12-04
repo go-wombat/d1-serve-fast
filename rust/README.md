@@ -29,8 +29,26 @@ POST the same JSON to `/v1/systemone` or `/decisions/v1/systemone`. GET `/health
 | `choice` | Named options, including multiple selections |
 | `score` | Two to ten ordered levels |
 | `text` | One source substring, Unicode character offsets and presence probability, or null |
+| `date` | Source text and normalized ISO date or timestamp |
+| `number` | Written value and unit, or a range estimate with an interval |
 
-Mix questions in one request. Classification accepts string or JSON state. Extraction needs a string and searches spans up to 512 tokens. Dates and amounts can be copied verbatim. Typed normalization, ranges, JSON paths and media still need the original worker.
+Mix questions in one request with a string or JSON state. A span inside one JSON string includes its [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901). Character offsets refer to the formatted state, including escapes. The returned text is unescaped. The span limit is 512 tokens for text and 32 for dates and numbers.
+
+For example, POST this body to extract an amount and a date.
+
+```json
+{
+  "state": {"invoice": "Balance EUR 725.40 due 17 December 2026"},
+  "questions": {
+    "balance": {"type": "number", "instructions": "Extract the outstanding balance.", "unit": "EUR"},
+    "due": {"type": "date", "instructions": "Extract the payment deadline."}
+  }
+}
+```
+
+Extraction keeps the source text when normalization returns null. Units are labels. No conversion is performed. Locale heuristics can differ from the checkpoint parser. Whole numbers must fit a signed or unsigned 64-bit integer. Fractional values use double precision.
+
+For an estimate, add `"range": [0, 40], "step": 1` to a number question. The worker scores up to 128 evenly spaced values and returns the median and calibrated 10th and 90th percentiles. Omitting the step uses 128 values. Media still requires the original worker.
 
 Each question set shares the state prefix. The checkpoint sets the number of questions per set. Each set must fit 8,192 tokens including prompt formatting and 262,144 output logits. Tiled attention streams keys. The GPU workspace grows on demand and stays allocated for reuse.
 
@@ -53,6 +71,12 @@ After adding extraction, a synthetic invoice matched the Python worker on four v
 |---|---:|---:|
 | After 238-token invoice | 251 MiB | 2,246 MiB |
 | After growing to 8,192 tokens | 251 MiB | 2,586 MiB |
+
+### Typed extraction checks
+
+The Rust worker matched the reference on invoice fields, offsets, missing date and payment decision. Nested JSON also matched, including an escaped quote and the path `/invoices/0/a~1b~0c`. Confidence values differed. The process used 252 MiB host PSS and 2,246 MiB GPU memory during these short requests.
+
+Two of three range estimates matched the reference median and interval after applying inverse calibration to the raw distribution. For the 128-value percentage grid, Python returned 21.26 with interval [0, 47.24] and Rust returned 14.17 with interval [0, 46.46]. Both missed the stated 30 percent. All 165 input IDs and 295 readout positions and token IDs matched. The numerical difference remains open.
 
 ### Earlier single-question CLI baseline (511-token limit, commit 19333f9)
 

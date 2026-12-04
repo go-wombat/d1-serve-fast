@@ -1,5 +1,6 @@
 //! Desktop d1 text worker. One GPU stream serves JSON lines or HTTP.
 mod prompt;
+mod values;
 use d1_rows::native::{Engine, MAX, MAX_LOGITS};
 use prompt::{Prompt, Request};
 use serde_json::{json, Value};
@@ -91,7 +92,7 @@ fn serve(
                 reply(
                     req,
                     200,
-                    json!({"status":"ok","model":"d1","precision":"FP8","engine":"rust","max_tokens":MAX,"max_batch":4,"question_types":["noul","choice","score","text"]}),
+                    json!({"status":"ok","model":"d1","precision":"FP8","engine":"rust","max_tokens":MAX,"max_batch":4,"question_types":["noul","choice","score","text","number","date"]}),
                     None,
                 );
             } else if req.method() != &Method::Post

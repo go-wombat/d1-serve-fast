@@ -3,12 +3,14 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    image: d1-serve-fast:0.1.9
+    image: ${D1_IMAGE:-wombat/d1-serve-fast:current}
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8080:18080"
+    environment:
+      D1_PRECISION: "${D1_PRECISION:-auto}"
+      D1_NVFP4_MLP: "${D1_NVFP4_MLP:-0}"
     volumes:
-      - ../models/${D1_MODEL:-d1-2B}:/models/checkpoint:ro  # D1_MODEL=d1-Omni-2B for audio
-      - d1-cache:/cache
+      - ../models/${D1_MODEL:-d1-2B}:/models/checkpoint:ro
     deploy:
       resources:
         reservations:
@@ -17,6 +19,3 @@ services:
               count: 1
               capabilities: [gpu]
     restart: unless-stopped
-
-volumes:
-  d1-cache:

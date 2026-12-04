@@ -201,11 +201,11 @@ def fp8_rowwise_works(torch) -> bool:
         return False
 
 
-def main(text_experiment=None, text_loader=None):
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--host', default='127.0.0.1')
-    parser.add_argument('--port', type=int, required=text_experiment is None)
+    parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--quant', choices=['none', 'tensor', 'row', 'int8'], default='row')
     parser.add_argument('--fp4', choices=['none', 'mlp', 'all'], default='none')  # NVFP4 W4A4 for these linears
     parser.add_argument('--fp8-attention', action=argparse.BooleanOptionalAction, default=False)
@@ -275,13 +275,8 @@ def main(text_experiment=None, text_loader=None):
     import importlib.util
     straight = {'device_map': 'cuda'} if importlib.util.find_spec('accelerate') else {}
     drop_file_cache(args.checkpoint)
-    if text_loader is None:
-        model = AutoModel.from_pretrained(str(args.checkpoint), trust_remote_code=True, dtype=torch.bfloat16,
-                                          attn_implementation='sdpa', **straight).eval().to('cuda')
-    else:
-        if args.quant != 'row' or not args.fuse or args.fp4 != 'none':
-            raise ValueError('The Rust CUDA loader uses fused rowwise FP8 weights')
-        model = text_loader(args.checkpoint)
+    model = AutoModel.from_pretrained(str(args.checkpoint), trust_remote_code=True, dtype=torch.bfloat16,
+                                      attn_implementation='sdpa', **straight).eval().to('cuda')
     drop_file_cache(args.checkpoint)
     model.fuse_projections = lambda: None  # fused below, as linears torchao quantizes
     _ = model.engine  # its lazy initialization calls model.to(), outside inference_mode
@@ -293,14 +288,14 @@ def main(text_experiment=None, text_loader=None):
 
     color = {'color': {'type': 'choice', 'instructions': 'What color is the image?',
                        'criteria': {'blue': 'Blue', 'red': 'Red'}}}
-    if text_loader is None and args.quant in ('row', 'tensor'):  # the unquantized answer, to compare with the FP8 model's below (BF16 and INT8
+    if args.quant in ('row', 'tensor'):  # the unquantized answer, to compare with the FP8 model's below (BF16 and INT8
         # check there alone: run here, before fusing, it fragmented the memory of an 8 GB Jetson by 0.7 GB, and fusing
         # ran out)
         print('BF16 image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
               flush=True)
     backbone = model.model.language_model
 
-    if args.fuse and text_loader is None:
+    if args.fuse:
         torch.cuda.empty_cache()  # the sanity check's blocks back first: on an 8 GB Jetson the fusing ran out of memory
         fuse_linears(torch, backbone)
     linears = [(name, module) for name, module in backbone.named_modules() if isinstance(module, torch.nn.Linear)]
@@ -316,7 +311,7 @@ def main(text_experiment=None, text_loader=None):
     fp4_names = {name for name, module in linears if fp4(module, name)}
     if args.quant == 'int8':
         int8_linears(torch, backbone, eligible_names)
-    elif args.quant != 'none' and text_loader is None:
+    elif args.quant != 'none':
         if fp4_names:  # NVFP4 (FP4 values, an FP8 scale for each 16), weights and activations; FP8 elsewhere
             from .experimental.fp4 import NVFP4Linear
             modules = dict(backbone.named_modules())
@@ -381,9 +376,8 @@ def main(text_experiment=None, text_loader=None):
             activation_dtype=torch.float8_e4m3fn, weight_dtype=torch.float8_e4m3fn, granularity=PerRow(),
             activation_value_lb=1e-12), filter_fn=vision_eligible)
         torch.cuda.empty_cache()
-    if text_loader is None:
-        print(f'{precision} image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
-              flush=True)
+    print(f'{precision} image sanity:', json.dumps(image_question(None, color, [Image.new('RGB', (256, 256), 'blue')])['answers']),
+          flush=True)
 
     if args.fp8_attention:
         # a lone unpadded request's full-attention layers (plain bidirectional SDPA in d1) in FP8 (d1_attn)
@@ -466,11 +460,6 @@ def main(text_experiment=None, text_loader=None):
         graphs = GraphPath(model, torch, buckets=buckets, lone_max=args.graph_max_tokens, max_rows=args.max_batch,
                            compile=args.compile != 'none')
         graphs.install()
-
-    if text_experiment is not None:
-        if graphs is None:
-            raise ValueError('The text experiment requires CUDA graphs')
-        return text_experiment(model, graphs, args.checkpoint / 'model.safetensors')
 
     has_audio = hasattr(model.model, 'audio_encoder')  # d1-Omni-2B
 

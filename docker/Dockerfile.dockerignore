@@ -1,0 +1,9 @@
+*
+!rust/
+rust/*
+!rust/Cargo.toml
+!rust/Cargo.lock
+!rust/build.rs
+!rust/*.cu
+!rust/src/
+!rust/package-runtime.sh

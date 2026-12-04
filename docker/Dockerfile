@@ -1,26 +1,21 @@
-# d1-serve-fast: LiquidAI d1-2B over HTTP, faster. The versions are the ones measured in results/benchmark.md.
-FROM python:3.12-slim-bookworm
+FROM rust:1.88.0-slim-bookworm AS build
+ADD https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb /tmp/cuda.deb
+RUN dpkg -i /tmp/cuda.deb && apt-get update && apt-get install -y --no-install-recommends \
+    g++ make cuda-nvcc-13-0 cuda-cccl-13-0 libcublas-dev-13-0 && rm -rf /var/lib/apt/lists/*
 
-# gcc builds Triton's kernel launchers at startup; libgomp for PyTorch's CPU ops
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev libgomp1 \
-    && rm -rf /var/lib/apt/lists/*
+ENV CUTLASS=/opt/cutlass PATH=/usr/local/cuda-13.0/bin:$PATH \
+    LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64
+ADD https://codeload.github.com/NVIDIA/cutlass/tar.gz/refs/tags/v4.3.3 /tmp/cutlass.tar.gz
+RUN echo 'f232806a955f91b47c005f30ad2b384ac8ab7c50bafdf25e95b821ffcbae84a8  /tmp/cutlass.tar.gz' | sha256sum -c - \
+    && mkdir -p "$CUTLASS" && tar -xzf /tmp/cutlass.tar.gz --strip-components=1 -C "$CUTLASS"
+WORKDIR /src
+COPY rust/ ./
+RUN RUSTFLAGS="-L native=$LD_LIBRARY_PATH" cargo build --release --locked --features native --bin d1-text \
+    && sh package-runtime.sh /rootfs
 
-RUN pip install --no-cache-dir torch==2.14.0 torchvision==0.29.0 --index-url https://download.pytorch.org/whl/cu130
-RUN pip install --no-cache-dir torchao==0.17.0 transformers==5.22.1 accelerate==1.16.0 huggingface_hub==2.4.0 tokenizers==0.23.3 \
-    safetensors==0.8.0 pillow==12.3.0 numpy==2.5.4
-
-COPY d1_serve_fast /app/d1_serve_fast
-WORKDIR /app
-
-# The checkpoint (d1-2B or d1-Omni-2B) is mounted at /models/checkpoint; the compile caches persist in /cache
-ENV HF_HUB_OFFLINE=1 \
-    TRANSFORMERS_OFFLINE=1 \
-    PYTHONUNBUFFERED=1 \
-    TORCHINDUCTOR_CACHE_DIR=/cache/inductor \
-    TRITON_CACHE_DIR=/cache/triton
-
-EXPOSE 8080
-HEALTHCHECK --interval=30s --timeout=5s --start-period=40m \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"
-CMD ["python", "-m", "d1_serve_fast", "--checkpoint", "/models/checkpoint", "--host", "0.0.0.0", "--port", "8080", \
-     "--fast-pictures"]
+FROM scratch
+COPY --from=build /rootfs/ /
+ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+EXPOSE 18080
+CMD ["/usr/local/bin/d1-text", "/models/checkpoint", "--listen", "0.0.0.0:18080"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s CMD ["/usr/local/bin/d1-text", "--health", "127.0.0.1:18080"]

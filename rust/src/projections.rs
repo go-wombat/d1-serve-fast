@@ -58,9 +58,9 @@ pub unsafe extern "C" fn project(
     // Measured on the 34-SM RTX PRO 2000. Split narrow outputs across
     // more blocks for short inputs. Avoid a half-empty tile at 129..192 rows.
     let (rows, cols) = match (m, n) {
-        (..=64, 2048) => (64, 64),
+        (..=64, 2048 | 15360) => (64, 64),
         (..=64, _) => (64, 128),
-        (65..=128, 2048) => (64, 128),
+        (65..=128, 2048 | 3088) => (64, 64),
         (65..=128, 6144) => (128, 64),
         (129..=192, n) if n > 2048 => (64, 128),
         _ => (128, 128),

@@ -9,11 +9,11 @@ using namespace cutlass;
 namespace ef = epilogue::fusion;
 
 // Y[i,j] = BF16((dot(X[i], W[j]) * xs[i]) * ws[j]).
-template<int Rows, int Cols>
+template<int Rows, int Cols, int Depth = 128>
 int project(int m, int n, int k, const float_e4m3_t *x, const float_e4m3_t *w,
             const float *xs, const float *ws, bfloat16_t *y, void *scratch,
             size_t bytes, cudaStream_t stream) {
-    using Tile = cute::Shape<cute::Int<Rows>, cute::Int<Cols>, cute::_128>;
+    using Tile = cute::Shape<cute::Int<Rows>, cute::Int<Cols>, cute::Int<Depth>>;
     using Cluster = cute::Shape<cute::_1, cute::_1, cute::_1>;
     using Row = layout::RowMajor;
     using Col = layout::ColumnMajor;
@@ -52,6 +52,7 @@ extern "C" int d1_project(int rows, int cols, int m, int n, int k, const float_e
     auto launch = rows == 64
         ? (cols == 64 ? project<64,64> : project<64,128>)
         : (cols == 64 ? project<128,64> : project<128,128>);
+    if (m > 64 && m <= 128 && n == 15360) launch = project<64,128,64>;
     return launch(m,n,k,x,w,xs,ws,y,scratch,bytes,stream);
 }
 

@@ -73,12 +73,12 @@ __global__ void vision_bias(B *x, const B *bias, int width, bool gelu) {
 }
 
 extern "C" {
-int vision_open(cublasHandle_t *handle, cudaStream_t s) {
+int blas_open(cublasHandle_t *handle, cudaStream_t s) {
     auto rc = cublasCreate(handle);
     return rc == CUBLAS_STATUS_SUCCESS ? cublasSetStream(*handle, s) : rc;
 }
-void vision_close(cublasHandle_t handle) { cublasDestroy(handle); }
-int vision_mm(cublasHandle_t handle, int m, int n, int k, const B *x, const B *w, B *out,
+void blas_close(cublasHandle_t handle) { cublasDestroy(handle); }
+int blas_mm(cublasHandle_t handle, int m, int n, int k, const B *x, const B *w, B *out,
               int stride, bool add) {
     float alpha = 1, beta = add ? 1 : 0;
     return cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, &alpha, w, CUDA_R_16BF, k, x,

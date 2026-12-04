@@ -3,7 +3,6 @@
 // Input layout: readout count, (token, sequence start, end, question) per row,
 // then (answer row, vocabulary id) per logit. Question zero is shared state.
 #include <cuda_bf16.h>
-#include "swiglu.cu"
 using B = __nv_bfloat16;
 
 __device__ float warp_sum(float x) {
@@ -217,7 +216,41 @@ __global__ void readout(int m, const B *h, const B *g, const B *table, const int
     }
 }
 
+__global__ void rms_bf16(const B *x, const B *gain, B *out) {
+    int base = blockIdx.x * 2048;
+    float ss = 0;
+    for (int j = threadIdx.x; j < 2048; j += 256) {
+        float v = x[base + j];
+        ss += v * v;
+    }
+    float inv = rsqrtf(sum256(ss) / 2048.f + 1.e-5f);
+    for (int j = threadIdx.x; j < 2048; j += 256)
+        out[base + j] = B(float(x[base + j]) * inv * float(gain[j]));
+}
+
+__global__ void gate_bf16(const B *x, B *out) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    int j = i + (i / 7680) * 7680;
+    float gate = x[j];
+    out[i] = B((gate / (1.f + expf(-gate))) * float(x[j + 7680]));
+}
+
 extern "C" {
+int text_device(int *sm) {
+    int device;
+    cudaDeviceProp prop;
+    cudaError_t rc = cudaGetDevice(&device);
+    if (rc != cudaSuccess) return rc;
+    rc = cudaGetDeviceProperties(&prop, device);
+    if (rc == cudaSuccess) *sm = prop.major * 10 + prop.minor;
+    return rc;
+}
+void text_rms_bf16(int m, const B *x, const B *gain, B *out, cudaStream_t s) {
+    rms_bf16<<<m, 256, 0, s>>>(x, gain, out);
+}
+void text_gate_bf16(int m, const B *x, B *out, cudaStream_t s) {
+    gate_bf16<<<m * 30, 256, 0, s>>>(x, out);
+}
 void text_embed(int m, const int *ids, const B *table, B *h, cudaStream_t s) {
     embed<<<m, 256, 0, s>>>(ids, table, h);
 }
@@ -233,9 +266,6 @@ void text_attention(int m, B *x, const B *qg, const B *kg, const int *ids, int s
     attend<false><<<dim3(m / 16, 16), 128, 16 * (4 * max(min(m, 256), 64) + 2 * min(m, 256)), s>>>(
         x, ids, sliding, out);
 }
-void text_swiglu(int m, const unsigned *x, unsigned short *q, float *scales, cudaStream_t s) {
-    swiglu<<<m, 256, 0, s>>>(x, q, scales);
-}
 void text_readout(int n, const B *h, const B *g, const B *table, const int *ids, float *out,
                   cudaStream_t s) {
     readout<<<64, 256, 0, s>>>(n, h, g, table, ids, out);
@@ -243,3 +273,68 @@ void text_readout(int n, const B *h, const B *g, const B *table, const int *ids,
 }
 
 #include "vision.cu"
+
+// Portable W8A8. One symmetric scale per token and per output channel.
+// The MLP down projection consumes SwiGLU directly.
+template<bool Gate>
+__global__ void int8_rows(const B *x, const B *gain, signed char *q, float *scales) {
+    constexpr int width = Gate ? 7680 : 2048;
+    int r = blockIdx.x, t = threadIdx.x;
+    x += r * (Gate ? 2 * width : width);
+    float values[width / 256], ss = 0;
+#pragma unroll
+    for (int i = 0; i < width / 256; ++i) {
+        int j = t + 256 * i;
+        float v = x[j];
+        if (Gate)
+            v = (v / (1.f + expf(-v))) * float(x[j + width]);
+        values[i] = v;
+        if (gain) ss += v * v;
+    }
+    float inv = gain ? rsqrtf(sum256(ss) / width + 1.e-5f) : 1.f;
+    float peak = 0;
+#pragma unroll
+    for (int i = 0; i < width / 256; ++i) {
+        if (gain) values[i] *= inv * float(gain[t + 256 * i]);
+        peak = fmaxf(peak, fabsf(values[i]));
+    }
+    __shared__ unsigned maxima[8];
+    unsigned m = __reduce_max_sync(0xffffffff, __float_as_uint(peak));
+    if (!(t & 31)) maxima[t / 32] = m;
+    __syncthreads();
+    m = __reduce_max_sync(0xffffffff, (t & 31) < 8 ? maxima[t & 31] : 0u);
+    float scale = fmaxf(__uint_as_float(m), 1.e-12f) / 127.f;
+    if (!t) scales[r] = scale;
+#pragma unroll
+    for (int i = 0; i < width / 256; ++i)
+        q[r * width + t + 256 * i] = __float2int_rn(values[i] / scale);
+}
+
+__global__ void rescale_int8(int n, const int *acc, const float *xs, const float *ws, B *out) {
+    int j = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
+    if (j < n) out[r*n+j] = float(acc[r*n+j]) * xs[r] * ws[j];
+}
+
+extern "C" void text_int8(int m, const B *x, const B *gain, bool gate, signed char *q,
+                           float *scales, cudaStream_t s) {
+    if (gate) int8_rows<true><<<m, 256, 0, s>>>(x, nullptr, q, scales);
+    else int8_rows<false><<<m, 256, 0, s>>>(x, gain, q, scales);
+}
+
+extern "C" int project_int8(cublasHandle_t handle, int m, int n, int k, const signed char *x,
+                            const signed char *w, const float *xs, const float *ws, B *out,
+                            int *acc, size_t bytes, cudaStream_t s) {
+    // Bound the temporary INT32 output even for an 8K request.
+    int rows = bytes / (sizeof(int) * n);
+    if (!rows) return CUBLAS_STATUS_INVALID_VALUE;
+    int alpha = 1, beta = 0;
+    for (int r = 0; r < m; r += rows) {
+        int count = min(rows, m - r);
+        auto rc = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, count, k, &alpha,
+                               w, CUDA_R_8I, k, x + r*k, CUDA_R_8I, k, &beta,
+                               acc, CUDA_R_32I, n, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+        if (rc != CUBLAS_STATUS_SUCCESS) return rc;
+        rescale_int8<<<dim3((n+255)/256, count), 256, 0, s>>>(n, acc, xs+r, ws, out+r*n);
+    }
+    return cudaGetLastError();
+}

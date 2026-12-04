@@ -1,6 +1,7 @@
 //! Packed d1-2B text inference. One stream owns the shared workspace.
 mod vision;
 use crate::{gpu, projections};
+use gpu::Precision;
 use gpu::{cudaMalloc, cudaMemcpyAsync, cudaStreamSynchronize};
 use serde_json::Value;
 use std::{
@@ -12,9 +13,41 @@ use std::{
 };
 pub use vision::Picture;
 type P = *mut c_void;
+const INT8_WORK: usize = 256 * 15360 * 4;
 pub const MAX: usize = 8192;
 pub const MAX_LOGITS: usize = 262144;
 extern "C" {
+    fn blas_open(handle: *mut P, s: P) -> i32;
+    fn blas_close(handle: P);
+    fn blas_mm(
+        handle: P,
+        m: i32,
+        n: i32,
+        k: i32,
+        x: P,
+        w: P,
+        out: P,
+        stride: i32,
+        add: bool,
+    ) -> i32;
+    fn text_int8(m: i32, x: P, gain: P, gate: bool, q: P, sc: P, s: P);
+    fn project_int8(
+        handle: P,
+        m: i32,
+        n: i32,
+        k: i32,
+        x: P,
+        w: P,
+        xs: P,
+        ws: P,
+        out: P,
+        acc: P,
+        bytes: usize,
+        s: P,
+    ) -> i32;
+    fn text_device(sm: *mut i32) -> i32;
+    fn text_rms_bf16(m: i32, x: P, gain: P, out: P, s: P);
+    fn text_gate_bf16(m: i32, x: P, out: P, s: P);
     fn cublasLtCreate(handle: *mut P) -> i32;
     fn cublasLtDestroy(handle: P) -> i32;
     fn pack_weight4(src: P, dst: P, rows: i32, k: i32, total: i32, offset: i32) -> i32;
@@ -93,7 +126,7 @@ impl File {
         }
         Matrix { data, n, k }
     }
-    fn matrix(&self, prefix: &str, names: &[&str], n: i32, k: i32) -> Matrix {
+    fn matrix(&self, prefix: &str, names: &[&str], n: i32, k: i32, precision: Precision) -> Matrix {
         let keys: Vec<_> = names
             .iter()
             .map(|name| {
@@ -102,7 +135,14 @@ impl File {
             .collect();
         let names: Vec<_> = keys.iter().map(|s| s.as_ptr()).collect();
         let p = unsafe {
-            gpu::weights_fp8(self.0, names.as_ptr(), names.len(), n as usize, k as usize)
+            gpu::weights_matrix(
+                self.0,
+                names.as_ptr(),
+                names.len(),
+                n as usize,
+                k as usize,
+                precision,
+            )
         };
         assert!(!p.is_null(), "cannot load {prefix}");
         Matrix {
@@ -130,10 +170,10 @@ struct Block {
     norms: [Device; 4],
 }
 impl Block {
-    fn load(f: &File, i: usize, kind: &str, nvfp4: bool) -> Self {
+    fn load(f: &File, i: usize, kind: &str, precision: Precision, nvfp4: bool) -> Self {
         let prefix = format!("layers.{i}");
         let weight = |name: &str, shape: &[usize]| f.tensor(&format!("{prefix}.{name}"), shape);
-        let mat = |names: &[&str], n, k| f.matrix(&prefix, names, n, k);
+        let mat = |names: &[&str], n, k| f.matrix(&prefix, names, n, k, precision);
         let mlp = |names: &[&str], n, k| {
             if nvfp4 {
                 f.mlp4(&prefix, names, n, k)
@@ -226,6 +266,9 @@ pub struct Engine {
     scale: Device,
     scratch: Device,
     nvfp4: Option<Nvfp4>,
+    blas: P,
+    pub sm: i32,
+    precision: Precision,
     logits: Device,
 }
 impl Drop for Engine {
@@ -236,27 +279,59 @@ impl Drop for Engine {
                 cudaGraphExecDestroy(g);
             }
             drop(self.vision.take());
+            if !self.blas.is_null() {
+                blas_close(self.blas);
+            }
             cudaStreamDestroy(self.stream);
         }
     }
 }
 impl Engine {
     pub fn precision(&self) -> &'static str {
-        if self.nvfp4.is_some() {
-            "FP8+NVFP4"
-        } else {
-            "FP8"
+        match self.precision {
+            Precision::Bf16 => "BF16",
+            Precision::Int8 => "INT8",
+            Precision::Fp8 if self.nvfp4.is_some() => "FP8+NVFP4",
+            Precision::Fp8 => "FP8",
         }
     }
     pub fn recipe(&self) -> &'static str {
-        if self.nvfp4.is_some() {
-            "d1-rust-fp8-row-nvfp4-mlp-4over6"
-        } else {
-            "d1-rust-fp8-e4m3fn-row"
+        match self.precision {
+            Precision::Bf16 => "d1-rust-bf16-cublas",
+            Precision::Int8 => "d1-rust-int8-row",
+            Precision::Fp8 if self.nvfp4.is_some() => "d1-rust-fp8-row-nvfp4-mlp-4over6",
+            Precision::Fp8 => "d1-rust-fp8-e4m3fn-row",
         }
     }
     pub fn load(dir: &Path) -> Self {
         let nvfp4 = std::env::var("D1_NVFP4_MLP").as_deref() == Ok("1");
+        let mut sm = 0;
+        unsafe { check(text_device(&mut sm)) };
+        assert!(
+            sm >= 80,
+            "d1 needs NVIDIA compute capability 8.0 or later, found SM{sm}"
+        );
+        let precision = match std::env::var("D1_PRECISION").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("auto") => {
+                if sm == 120 {
+                    Precision::Fp8
+                } else {
+                    Precision::Int8
+                }
+            }
+            Ok("bf16") => Precision::Bf16,
+            Ok("int8") => Precision::Int8,
+            Ok("fp8") if sm == 120 => Precision::Fp8,
+            Ok("fp8") => {
+                panic!("The CUTLASS FP8 kernel requires SM120, found SM{sm}. Use D1_PRECISION=auto")
+            }
+            _ => panic!("D1_PRECISION must be auto, bf16, int8 or fp8"),
+        };
+        assert!(
+            !nvfp4 || precision == Precision::Fp8,
+            "D1_NVFP4_MLP requires the SM120 FP8 path"
+        );
+        eprintln!("d1 SM{sm}, {precision:?}, NVFP4 MLP={nvfp4}");
         let config: Value =
             serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
         let cfg = &config["text_config"];
@@ -277,14 +352,21 @@ impl Engine {
             .iter()
             .enumerate()
             .map(|(i, k)| {
-                let layer = Block::load(&f, i, k.as_str().unwrap(), nvfp4);
+                let layer = Block::load(&f, i, k.as_str().unwrap(), precision, nvfp4);
                 unsafe { gpu::discard_pages(f.0) };
                 layer
             })
             .collect();
         let mut stream = null_mut();
         unsafe { check(cudaStreamCreateWithFlags(&mut stream, 1)) };
+        let mut blas = null_mut();
+        if precision != Precision::Fp8 {
+            unsafe { check(blas_open(&mut blas, stream)) };
+        }
         Self {
+            sm,
+            precision,
+            blas,
             stream,
             graphs: HashMap::new(),
             path,
@@ -297,9 +379,15 @@ impl Engine {
             h: Device::new(512 * 2048 * 2),
             wide: Device::new(512 * 15360 * 2),
             tmp: Device::new(512 * 2048 * 2),
-            q: Device::new(512 * 7680),
+            q: Device::new(512 * 7680 * if precision == Precision::Bf16 { 2 } else { 1 }),
             scale: Device::new(512 * 4),
-            scratch: Device::new(if nvfp4 { Nvfp4::WORK } else { 1 << 20 }),
+            scratch: Device::new(if nvfp4 {
+                Nvfp4::WORK
+            } else if precision == Precision::Int8 {
+                INT8_WORK
+            } else {
+                1 << 20
+            }),
             nvfp4: nvfp4.then(Nvfp4::new),
             logits: Device::new(MAX_LOGITS * 4),
         }
@@ -307,9 +395,39 @@ impl Engine {
     unsafe fn forward(&self, m: i32, embed: bool) {
         let s = self.stream;
         let (h, tmp, wide, q, sc) = (self.h.0, self.tmp.0, self.wide.0, self.q.0, self.scale.0);
-        let convert = |x, gain| check(projections::quantize_rows(m, x, gain, 1e-5, q, sc, s));
+        let bf16 = self.precision == Precision::Bf16;
+        let convert = |x: P, gain: P| {
+            if bf16 {
+                text_rms_bf16(m, x, gain, q, s);
+            } else if self.precision == Precision::Int8 {
+                text_int8(m, x, gain, false, q, sc, s);
+            } else {
+                check(projections::quantize_rows(m, x, gain, 1e-5, q, sc, s));
+            }
+        };
         let mm = |w: &Matrix, out| {
+            if bf16 {
+                return check(blas_mm(
+                    self.blas, m, w.n, w.k, q, w.data.0, out, w.n, false,
+                ));
+            }
             let scales = w.data.0.add((w.n * w.k) as usize);
+            if self.precision == Precision::Int8 {
+                return check(project_int8(
+                    self.blas,
+                    m,
+                    w.n,
+                    w.k,
+                    q,
+                    w.data.0,
+                    sc,
+                    scales,
+                    out,
+                    self.scratch.0,
+                    INT8_WORK,
+                    s,
+                ));
+            }
             check(projections::project(
                 m,
                 w.n,
@@ -350,18 +468,28 @@ impl Engine {
         for l in &self.layers {
             convert(h, l.norms[0].0);
             mm(&l.input, wide);
+            // BF16 mixer outputs can feed cuBLAS directly.
+            let mixed = if bf16 { q } else { tmp };
             match &l.mix {
-                Mixer::Conv(w) => text_conv(m, wide, w.0, self.ids.0, tmp, s),
+                Mixer::Conv(w) => text_conv(m, wide, w.0, self.ids.0, mixed, s),
                 Mixer::Attention { q, k, sliding } => {
-                    text_attention(m, wide, q.0, k.0, self.ids.0, *sliding as i32, tmp, s)
+                    text_attention(m, wide, q.0, k.0, self.ids.0, *sliding as i32, mixed, s)
                 }
             }
-            convert(tmp, null_mut());
+            if !bf16 {
+                convert(tmp, null_mut());
+            }
             mm(&l.output, tmp);
             text_residual(m, h, tmp, l.norms[1].0, s);
             convert(h, l.norms[2].0);
             mlp(&l.up, wide);
-            text_swiglu(m, wide, q, sc, s);
+            if bf16 {
+                text_gate_bf16(m, wide, q, s);
+            } else if self.precision == Precision::Int8 {
+                text_int8(m, wide, null_mut(), true, q, sc, s);
+            } else {
+                text_swiglu(m, wide, q, sc, s);
+            }
             mlp(&l.down, tmp);
             text_residual(m, h, tmp, l.norms[3].0, s);
         }
@@ -399,7 +527,14 @@ impl Engine {
         self.h = Device::new(n * 2048 * 2);
         self.tmp = Device::new(n * 2048 * 2);
         self.wide = Device::new(n * 15360 * 2);
-        self.q = Device::new(n * 7680);
+        self.q = Device::new(
+            n * 7680
+                * if self.precision == Precision::Bf16 {
+                    2
+                } else {
+                    1
+                },
+        );
         self.scale = Device::new(n * 4);
         self.capacity = n;
     }

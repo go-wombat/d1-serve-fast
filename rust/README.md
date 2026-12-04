@@ -1,8 +1,25 @@
 # d1 desktop Rust experiment
 
-## Standalone text and image inference on SM120
+## Standalone NVIDIA text and image inference
 
 `d1-text` serves text and images over HTTP or JSON lines. The process uses Rust and CUDA throughout, including the health check. It requires neither Python nor PyTorch. It reads LiquidAI/d1-2B weights, tokenizer, configuration and calibration from the checkpoint directory. Keep that directory immutable while loading. The binary needs the NVIDIA driver, CUDA 13 runtime, cuBLAS 13 (including cuBLASLt) and system libraries.
+
+### GPU selection
+
+One Linux x86-64 image selects its language kernels from the visible GPU at startup. `GET /health` reports `sm` (for example, 86 means compute capability 8.6) and `precision`. The vision encoder stays BF16. Choose a mode with `D1_PRECISION` in the worker environment or the supplied Compose file.
+
+| Setting | Execution |
+|---|---|
+| `auto` (default) | FP8 on SM120, rowwise INT8 elsewhere from SM80 onward |
+| `int8` | cuBLAS W8A8 with INT32 accumulation and per-row scales |
+| `bf16` | Unquantized checkpoint matrices with cuBLAS and FP32 accumulation |
+| `fp8` | SM120 only, with optional `D1_NVFP4_MLP=1` |
+
+The shared kernels include native code for SM80, SM89, SM90, SM100 and SM120 plus compute_80 PTX. Under [NVIDIA's binary compatibility rules](https://docs.nvidia.com/cuda/blackwell-compatibility-guide/index.html), SM86 can use SM80 code. The specialized CUTLASS and NVFP4 objects remain SM120a-only. Explicitly incompatible precision settings fail before weight loading. A CUDA 13 compatible driver and enough GPU memory are required. This image does not cover pre-Ampere GPUs, AMD, Apple Silicon or ARM hosts.
+
+**Hardware verification:** RTX PRO 2000 Blackwell only for this native build. The binary targets above were inspected with CUDA 13 cuobjdump. A forced PTX JIT INT8 request also succeeded on the RTX. Cross-generation timings in the older Python benchmarks do not verify the Rust worker.
+
+### Build
 
 Build with Rust 1.88, CUDA 13 nvcc on PATH, matching cuBLAS headers and [CUTLASS 4.3.3](https://github.com/NVIDIA/cutlass/tree/v4.3.3). Run from the repository root.
 
@@ -101,6 +118,18 @@ docker compose --project-directory "$MODEL_DIR" -f "$PWD/rust/compose.native.yam
 The script packages the binary, dynamic loader and runtime libraries in a scratch image tagged `wombat/d1-serve-fast:current`. Set `D1_IMAGE` to override the tag for both commands. The NVIDIA container runtime supplies the driver. Compose mounts the weights, tokenizer, configuration and calibration read-only. The service and its health check run without Python. The external `model-private` network must already exist. Port 18080 has no host binding.
 
 On the desktop, the replacement image was 612 MB versus 6.17 GB previously, excluding checkpoint files. After image and text requests the native process used 529 MiB RSS and 2,664 MiB GPU memory. Container memory also includes the file cache for the mapped checkpoint.
+
+### Portable projection measurements
+
+One RTX PRO 2000, one loopback HTTP client with keep-alive, 108 warm timings on the same short PII set. GPU memory is the process allocation reported by nvidia-smi after an 8,192-token request and before loading vision.
+
+| Language path | Median ms | p95 ms | GPU MiB | Decisions differing from BF16 on 1,050 borderline texts |
+|---|---:|---:|---:|---:|
+| BF16 | 13.09 | 16.64 | 3,920 | reference |
+| INT8 | 7.62 | 9.94 | 2,626 | 20 |
+| FP8 | 7.23 | 8.92 | 2,586 | 12 |
+
+All three matched 116/116 synthetic labels, extracted the four invoice values, identified a blue test image and served 8,192 tokens. The borderline texts have no labels. Counts measure disagreement at 0.5. The FP8 answers matched the preceding build on all 119 text requests. INT8 is the portable default to reduce memory. Use BF16 to compare against unquantized weights.
 
 ### Optional NVFP4 MLP on RTX PRO 2000
 

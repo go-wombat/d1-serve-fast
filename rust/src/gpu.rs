@@ -138,12 +138,26 @@ fn e4m3(x: f32) -> u8 {
     sign | code
 }
 
-fn quantize_row(src: &[u8], dst: &mut [u8]) -> f32 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Precision {
+    Bf16,
+    Int8,
+    Fp8,
+}
+
+fn quantize_row(src: &[u8], dst: &mut [u8], precision: Precision) -> f32 {
     let values = || {
         src.chunks_exact(2)
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
     };
     let peak = values().map(|v| v & 0x7fff).max().unwrap_or(0);
+    if precision == Precision::Int8 {
+        let scale = (f32::from_bits((peak as u32) << 16) / 127.).max(1.0e-12);
+        for (out, v) in dst.iter_mut().zip(values()) {
+            *out = (f32::from_bits((v as u32) << 16) / scale).round_ties_even() as i8 as u8;
+        }
+        return scale;
+    }
     // TorchAO divides the BF16 peak by 448 in BF16 before expanding to FP32.
     let bits = (f32::from_bits((peak as u32) << 16) / 448.).to_bits();
     let scale = f32::from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000);
@@ -170,15 +184,32 @@ pub unsafe extern "C" fn weights_fp8(
     rows: usize,
     cols: usize,
 ) -> *mut c_void {
+    weights_matrix(handle, names, n, rows, cols, Precision::Fp8)
+}
+
+pub(super) unsafe fn weights_matrix(
+    handle: *const c_void,
+    names: *const *const c_char,
+    n: usize,
+    rows: usize,
+    cols: usize,
+    precision: Precision,
+) -> *mut c_void {
+    let bf16 = precision == Precision::Bf16;
     let w = &*handle.cast::<Checkpoint>();
     if cols == 0 || cols % 4 != 0 {
         return ptr::null_mut();
     }
-    let Some(size) = cols.checked_add(4).and_then(|r| r.checked_mul(rows)) else {
+    let stride = if bf16 {
+        cols.checked_mul(2)
+    } else {
+        cols.checked_add(4)
+    };
+    let Some(size) = stride.and_then(|r| r.checked_mul(rows)) else {
         return ptr::null_mut();
     };
     let mut bytes = vec![0u8; size];
-    let (q, scales) = bytes.split_at_mut(rows * cols);
+    let (q, scales) = bytes.split_at_mut(if bf16 { size } else { rows * cols });
     let mut row = 0;
     for &name in slice::from_raw_parts(names, n) {
         let Ok(name) = CStr::from_ptr(name).to_str() else {
@@ -195,8 +226,15 @@ pub unsafe extern "C" fn weights_fp8(
             return ptr::null_mut();
         }
         let (a, b) = t.data_offsets;
-        for src in w.file[w.start + a..w.start + b].chunks_exact(2 * cols) {
-            let scale = quantize_row(src, &mut q[row * cols..(row + 1) * cols]);
+        let data = &w.file[w.start + a..w.start + b];
+        if bf16 {
+            let start = row * cols * 2;
+            q[start..start + data.len()].copy_from_slice(data);
+            row += t.shape[0];
+            continue;
+        }
+        for src in data.chunks_exact(2 * cols) {
+            let scale = quantize_row(src, &mut q[row * cols..(row + 1) * cols], precision);
             scales[row * 4..row * 4 + 4].copy_from_slice(&scale.to_le_bytes());
             row += 1;
         }

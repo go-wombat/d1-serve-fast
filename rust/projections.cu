@@ -114,3 +114,8 @@ extern "C" int d1_convert(int m, const __nv_bfloat162 *x, const __nv_bfloat162 *
     else convert<false><<<m,256,0,stream>>>(x,gain,eps,q,scales);
     return int(cudaGetLastError());
 }
+
+#include "swiglu.cu"
+extern "C" void text_swiglu(int m, const unsigned *x, unsigned short *q, float *scales, cudaStream_t s) {
+    swiglu<<<m, 256, 0, s>>>(x, q, scales);
+}

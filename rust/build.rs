@@ -17,11 +17,20 @@ fn main() {
     }
     for source in sources {
         let obj = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{source}.o"));
-        let status = Command::new("nvcc")
+        // Only the CUTLASS FP8 and optional NVFP4 units require SM120a.
+        let mut nvcc = Command::new("nvcc");
+        if source == "text.cu" {
+            for sm in ["80", "89", "90", "100", "120"] {
+                nvcc.arg(format!("-gencode=arch=compute_{sm},code=sm_{sm}"));
+            }
+            nvcc.arg("-gencode=arch=compute_80,code=compute_80");
+        } else {
+            nvcc.arg("-arch=sm_120a");
+        }
+        let status = nvcc
             .args([
                 "-std=c++17",
                 "-O3",
-                "-arch=sm_120a",
                 "--expt-relaxed-constexpr",
                 "-Xcompiler=-fPIC",
                 "-I",

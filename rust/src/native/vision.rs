@@ -2,19 +2,6 @@
 use super::*;
 
 extern "C" {
-    fn vision_open(handle: *mut P, s: P) -> i32;
-    fn vision_close(handle: P);
-    fn vision_mm(
-        handle: P,
-        m: i32,
-        n: i32,
-        k: i32,
-        x: P,
-        w: P,
-        out: P,
-        stride: i32,
-        add: bool,
-    ) -> i32;
     fn vision_input(n: i32, w: i32, rgb: P, out: P, s: P);
     fn vision_normalize(n: i32, x: P, g: P, b: P, out: P, s: P);
     fn vision_spatial(h: i32, w: i32, x: P, g: P, out: P, s: P);
@@ -154,7 +141,7 @@ pub(super) struct Vision {
 }
 impl Drop for Vision {
     fn drop(&mut self) {
-        unsafe { vision_close(self.handle) }
+        unsafe { blas_close(self.handle) }
     }
 }
 impl Vision {
@@ -162,7 +149,7 @@ impl Vision {
         let f = File(unsafe { gpu::weights_open(path.as_ptr()) });
         assert!(!f.0.is_null(), "cannot open vision checkpoint");
         let mut handle = null_mut();
-        unsafe { check(vision_open(&mut handle, stream)) }
+        unsafe { check(blas_open(&mut handle, stream)) }
         let tower = |name: &str, shape: &[usize]| {
             f.named(&format!("model.vision_tower.{name}.weight"), shape)
         };
@@ -233,17 +220,7 @@ impl Vision {
             self.work.b.0,
         );
         let mm = |m, n, k, input, w: &Device, out, stride, add| {
-            check(vision_mm(
-                self.handle,
-                m,
-                n,
-                k,
-                input,
-                w.0,
-                out,
-                stride,
-                add,
-            ))
+            check(blas_mm(self.handle, m, n, k, input, w.0, out, stride, add))
         };
         check(cudaMemcpyAsync(
             rgb,

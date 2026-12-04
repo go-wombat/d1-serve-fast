@@ -12,23 +12,31 @@ use std::{
 extern "C" {
     fn cudaMallocHost(data: *mut *mut c_void, bytes: usize) -> i32;
     fn cudaFreeHost(data: *mut c_void) -> i32;
-    fn cudaMemcpyAsync(
+    pub(super) fn cudaMemcpyAsync(
         dst: *mut c_void,
         src: *const c_void,
         bytes: usize,
         kind: i32,
         stream: *mut c_void,
     ) -> i32;
-    fn cudaMalloc(data: *mut *mut c_void, bytes: usize) -> i32;
+    pub(super) fn cudaMalloc(data: *mut *mut c_void, bytes: usize) -> i32;
     fn cudaMemcpy(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32) -> i32;
     fn cudaFree(data: *mut c_void) -> i32;
-    fn cudaStreamSynchronize(stream: *mut c_void) -> i32;
+    pub(super) fn cudaStreamSynchronize(stream: *mut c_void) -> i32;
 }
 
 struct Checkpoint {
     file: Mmap,
     start: usize,
     metadata: Metadata,
+}
+
+// The native loader calls this between layers after synchronous uploads.
+// No tensor slice is live, and the read-only checkpoint remains immutable.
+#[cfg(feature = "native")]
+pub(super) unsafe fn discard_pages(handle: *mut c_void) {
+    let file = &(*handle.cast::<Checkpoint>()).file;
+    let _ = file.unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
 }
 
 /// # Safety

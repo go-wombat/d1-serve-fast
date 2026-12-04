@@ -1,6 +1,38 @@
 # d1 desktop Rust experiment
 
-## GPU-resident text weights
+## Standalone text inference on SM120
+
+`d1-text` runs one yes/no question per input line without Python, PyTorch or a running model server. It reads LiquidAI/d1-2B weights, tokenizer, configuration and calibration from the checkpoint directory. Keep that directory immutable while loading. The binary needs the NVIDIA driver, CUDA 13 runtime and system libraries.
+
+Build with Rust 1.88, CUDA 13 nvcc on PATH and [CUTLASS 4.3.3](https://github.com/NVIDIA/cutlass/tree/v4.3.3). Run from the repository root.
+
+```sh
+export CUTLASS=/path/to/cutlass-4.3.3
+export CUDA_LIB=/opt/runtime/nvidia/cu13/lib
+export LD_LIBRARY_PATH="$CUDA_LIB:${LD_LIBRARY_PATH:-}"
+RUSTFLAGS="-L native=$CUDA_LIB" cargo build --release --locked --manifest-path rust/Cargo.toml --features native --bin d1-text
+printf '%s\n' '{"state":"Please send the invoice tomorrow.","questions":{"q":{"type":"noul","instructions":"Is this a payment request?"}}}' |
+  rust/target/release/d1-text /models/checkpoint
+```
+
+Keep stdin open to reuse the model. Supply a string state and one named `noul` question with string instructions. The limit is 511 tokens including the prompt. Unsupported requests return a JSON error. There is no HTTP listener, batching, media, custom criteria or other question type in this binary. The existing HTTP worker is unchanged.
+
+Rust prepares the prompt, tokenizes, loads weights, captures one CUDA graph per length bucket and scores the answer. The graphs share one workspace and run serially. The CUDA code implements the seven-tap convolution, residual norms, partial and full RoPE, bidirectional and sliding attention, SwiGLU and the tied answer projection. Attention uses [WMMA](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html) on 16 queries at a time. Only valid keys participate in softmax.
+
+### Single-request results on RTX PRO 2000
+
+The same 116 synthetic texts used eight buckets from 48 to 160 tokens. Latency excludes the first request per bucket. Native timing includes the JSON pipe round trip. The previous Python measurement timed the in-process model call. Memory covers the inference process after warm-up. The peak is Linux VmHWM during the run, including checkpoint loading.
+
+| Metric | Python with Rust projections | Standalone Rust and CUDA |
+|---|---:|---:|
+| Median over 108 warm requests | 6.907 ms | 7.004 ms |
+| GPU memory | 2,358 MiB | 2,244 MiB |
+| Host memory (PSS) | 1,237 MiB | 263 MiB |
+| Peak resident host memory | 4,219 MiB | 768 MiB |
+
+The native run took 3.79 seconds from process launch to the first answer. Releasing mapped checkpoint pages after each layer reduced peak RSS from 3,566 MiB in the first native build. All 116 decisions matched the original Python reference at 0.5. The largest absolute probability difference was 0.03635 (rounded up). This measures agreement on this workload only. At 511 tokens the native probability was 0.94032 and the HTTP worker returned 0.93764. The next token triggered the native length error. A separate Unicode request containing a literal special token matched the HTTP worker to displayed precision.
+
+## Python-driven GPU text experiment
 
 The desktop text command targets SM120 (RTX PRO 2000 Blackwell). Build with CUDA 13 `nvcc` on PATH, Rust 1.88 and [CUTLASS 4.3.3](https://github.com/NVIDIA/cutlass/tree/v4.3.3). Set `CUTLASS` to the checkout root and `CUDA_LIB` to the directory containing `libcudart.so.13`. The runtime paths below are from the test container. The compiler and CUTLASS headers are only needed at build time.
 

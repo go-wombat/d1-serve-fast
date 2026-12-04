@@ -3,6 +3,7 @@
 // Input layout: readout count, (token, sequence start, end, question) per row,
 // then (answer row, vocabulary id) per logit. Question zero is shared state.
 #include <cuda_bf16.h>
+#include <type_traits>
 using B = __nv_bfloat16;
 
 __device__ float warp_sum(float x) {
@@ -27,16 +28,45 @@ __global__ void embed(const int *ids, const B *table, B *h) {
         h[r * 2048 + j] = table[ids[1 + 4 * r] * 2048 + j];
 }
 
-__global__ void residual(B *h, const B *x, const B *gain) {
-    int base = blockIdx.x * 2048;
-    float ss = 0;
-    for (int j = threadIdx.x; j < 2048; j += 256) {
-        float v = x[base + j];
-        ss += v * v;
+// Four or eight BF16 values through one 8- or 16-byte access: the scalar loops reached about a quarter of the
+// Orin's memory bandwidth.
+template <int N>
+__device__ __forceinline__ void load_bf16(const B *p, float *v) {
+    using V = std::conditional_t<N == 8, uint4, uint2>;
+    V u = *reinterpret_cast<const V *>(p);
+    auto h = reinterpret_cast<const __nv_bfloat162 *>(&u);
+#pragma unroll
+    for (int i = 0; i < N / 2; ++i) {
+        float2 f = __bfloat1622float2(h[i]);
+        v[2 * i] = f.x;
+        v[2 * i + 1] = f.y;
     }
+}
+template <int N>
+__device__ __forceinline__ void store_bf16(B *p, const float *v) {
+    using V = std::conditional_t<N == 8, uint4, uint2>;
+    V u;
+    auto h = reinterpret_cast<__nv_bfloat162 *>(&u);
+#pragma unroll
+    for (int i = 0; i < N / 2; ++i)
+        h[i] = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
+    *reinterpret_cast<V *>(p) = u;
+}
+
+__global__ void residual(B *h, const B *x, const B *gain) {
+    int base = blockIdx.x * 2048 + threadIdx.x * 8;
+    float v[8], a[8], g[8], ss = 0;
+    load_bf16<8>(x + base, v);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        ss += v[i] * v[i];
     float inv = rsqrtf(sum256(ss) / 2048.f + 1.e-5f);
-    for (int j = threadIdx.x; j < 2048; j += 256)
-        h[base + j] = float(h[base + j]) + float(x[base + j]) * inv * float(gain[j]);
+    load_bf16<8>(h + base, a);
+    load_bf16<8>(gain + threadIdx.x * 8, g);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        a[i] += v[i] * inv * g[i];
+    store_bf16<8>(h + base, a);
 }
 
 __global__ void convolution(const B *x, const B *w, const int *ids, int start, B *out) {
@@ -278,27 +308,42 @@ void text_readout(int n, const B *h, const B *g, const B *table, const int *ids,
 // The MLP down projection consumes SwiGLU directly.
 template<bool Gate>
 __global__ void int8_rows(const B *x, const B *gain, signed char *q, float *scales) {
-    constexpr int width = Gate ? 7680 : 2048;
+    // Eight values per access; a thread takes every 256th group of eight.
+    constexpr int width = Gate ? 7680 : 2048, groups = (width / 8 + 255) / 256;
     int r = blockIdx.x, t = threadIdx.x;
     x += r * (Gate ? 2 * width : width);
-    float values[width / 256], ss = 0;
+    float values[groups][8] = {}, ss = 0;
 #pragma unroll
-    for (int i = 0; i < width / 256; ++i) {
-        int j = t + 256 * i;
-        float v = x[j];
-        // BF16 where the model rounds (SwiGLU, then RMSNorm below): on the Orin's boxes this matched the
-        // checkpoint's presence answers where FP32 here changed one in 52.
-        if (Gate)
-            v = float(B(float(B(v / (1.f + expf(-v)))) * float(x[j + width])));
-        values[i] = v;
-        if (gain) ss += v * v;
+    for (int i = 0; i < groups; ++i) {
+        int j = (t + 256 * i) * 8;
+        if (j >= width) continue;
+        load_bf16<8>(x + j, values[i]);
+        float up[8];
+        if (Gate) load_bf16<8>(x + j + width, up);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            float v = values[i][e];
+            // BF16 where the model rounds (SwiGLU, then RMSNorm below): on the Orin's boxes this matched the
+            // checkpoint's presence answers where FP32 here changed one in 52.
+            if (Gate)
+                v = float(B(float(B(v / (1.f + expf(-v)))) * up[e]));
+            values[i][e] = v;
+            if (gain) ss += v * v;
+        }
     }
     float inv = gain ? rsqrtf(sum256(ss) / width + 1.e-5f) : 1.f;
     float peak = 0;
 #pragma unroll
-    for (int i = 0; i < width / 256; ++i) {
-        if (gain) values[i] = float(B(float(B(values[i] * inv)) * float(gain[t + 256 * i])));
-        peak = fmaxf(peak, fabsf(values[i]));
+    for (int i = 0; i < groups; ++i) {
+        int j = (t + 256 * i) * 8;
+        if (j >= width) continue;
+        float g[8];
+        if (gain) load_bf16<8>(gain + j, g);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if (gain) values[i][e] = float(B(float(B(values[i][e] * inv)) * g[e]));
+            peak = fmaxf(peak, fabsf(values[i][e]));
+        }
     }
     __shared__ unsigned maxima[8];
     unsigned m = __reduce_max_sync(0xffffffff, __float_as_uint(peak));
@@ -308,8 +353,15 @@ __global__ void int8_rows(const B *x, const B *gain, signed char *q, float *scal
     float scale = fmaxf(__uint_as_float(m), 1.e-12f) / 127.f;
     if (!t) scales[r] = scale;
 #pragma unroll
-    for (int i = 0; i < width / 256; ++i)
-        q[r * width + t + 256 * i] = __float2int_rn(values[i] / scale);
+    for (int i = 0; i < groups; ++i) {
+        int j = (t + 256 * i) * 8;
+        if (j >= width) continue;
+        unsigned word[2] = {};
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+            word[e / 4] |= unsigned(__float2int_rn(values[i][e] / scale) & 0xff) << 8 * (e % 4);
+        *reinterpret_cast<uint2 *>(q + r * width + j) = make_uint2(word[0], word[1]);
+    }
 }
 
 extern "C" void text_int8(int m, const B *x, const B *gain, bool gate, signed char *q,

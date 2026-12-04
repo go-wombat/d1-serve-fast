@@ -85,23 +85,24 @@ Measured on 2026-12-04 against the Python server on the same device: stock is th
 
 | Box question | Stock | Recipe | Rust |
 |---|---:|---:|---:|
-| 60 thermal frames, 640×512 (413 tokens), median | 399 ms | 191 ms | **168 ms** |
-| 52 synthetic crops, 384×384 (237 tokens), median | 233 ms | 117 ms | **90 ms** |
+| 60 thermal frames, 640×512 (413 tokens), median | 399 ms | 191 ms | **154 ms** |
+| 52 synthetic crops, 384×384 (237 tokens), median | 233 ms | 117 ms | **85 ms** |
 | Memory used by d1 (MemAvailable before and while serving) | | 5.6 GB | **2.7 GB** |
 
 | 52 synthetic crops with true boxes | Stock | Recipe | Rust |
 |---|---:|---:|---:|
-| IoU with the true box | 0.557 | 0.560 | 0.557 |
+| IoU with the true box | 0.557 | 0.560 | 0.558 |
 | Presence answers differing from stock | | 0 | 0 |
-| IoU with stock where both found the object (lowest) | | 0.969 (0.880) | 0.971 (0.914) |
+| IoU with stock where both found the object (lowest) | | 0.969 (0.880) | 0.967 (0.885) |
 
-On the 90 frames, the Rust worker's presence answer differed from stock on one, as the recipe's did, with IoU 0.978 against stock where both found the object.
+On the 90 frames, the Rust worker's presence answer differed from stock on one, as the recipe's did, with IoU 0.975 against stock where both found the object.
 
 Changes made for the Orin. They apply to every build; the RTX PRO 2000 has not been measured again since:
 
 - INT8 projections in CUTLASS with both scales applied in the epilogue ([int8.cu](int8.cu)), in place of cuBLAS INT32 output and a rescaling pass. The values are the same: INT32 sums are exact at these sizes. On the Orin, d1's shapes for a frame ran at about 20 TOPS, against 15.4 for PyTorch's cuBLAS INT8 at 8192³. Tiles are the fastest of six for each shape on the Orin.
 - INT8 activations are rounded to BF16 where the model rounds, after RMSNorm and after SwiGLU. With FP32 there, one crop's presence answer differed from stock.
 - The vision tower's attention uses FlashAttention-2 on BF16 tensor cores ([vision.cu](vision.cu)). For a frame it takes 1.3 ms per layer instead of 10.4 ms with `attend<true>`. On random inputs the outputs stayed within one BF16 step of `attend<true>`.
+- The residual, INT8 row, vision norm and vision gate kernels read and write eight (vision norm four) BF16 values per access. One value per access ran at about a quarter of the Orin's memory bandwidth. A frame went from 168 to 154 ms.
 - The loader drops the checkpoint's pages from the file cache with `posix_fadvise`, not only from the mapping. On the Jetson the cache shares memory with the GPU: while it held the checkpoint, a 32 MB CUDA allocation failed with 4.5 GB available.
 
 Loading takes about 46 s: the Orin's CPU quantizes the weights.

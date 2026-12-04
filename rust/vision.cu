@@ -14,24 +14,26 @@ __global__ void patchify(const unsigned char *rgb, B *out, int w) {
     }
 }
 __global__ void vision_norm(const B *x, const B *gain, const B *bias, B *out) {
-    int base = blockIdx.x * 1024, t = threadIdx.x;
-    float mean = 0, ss = 0;
+    int c = threadIdx.x * 4, base = blockIdx.x * 1024 + c;
+    float v[4], g[4], b[4], mean = 0, ss = 0;
+    load_bf16<4>(x + base, v);
     if (bias) {
-        for (int i = t; i < 1024; i += 256)
-            mean += float(x[base + i]);
+        for (int i = 0; i < 4; ++i)
+            mean += v[i];
         mean = sum256(mean) / 1024.f;
         __syncthreads();
     }
-    for (int i = t; i < 1024; i += 256) {
-        float v = float(x[base + i]) - mean;
-        ss += v * v;
-    }
+    for (int i = 0; i < 4; ++i)
+        ss += (v[i] - mean) * (v[i] - mean);
     float inv = rsqrtf(sum256(ss) / 1024.f + (bias ? 1e-6f : 1e-5f));
-    for (int i = t; i < 1024; i += 256) {
-        float v = (float(x[base + i]) - mean) * inv;
-        out[base + i] =
-            bias ? B(v * float(gain[i]) + float(bias[i])) : B(float(B(v)) * float(gain[i]));
+    load_bf16<4>(gain + c, g);
+    if (bias)
+        load_bf16<4>(bias + c, b);
+    for (int i = 0; i < 4; ++i) {
+        float n = (v[i] - mean) * inv;
+        v[i] = bias ? n * g[i] + b[i] : float(B(n)) * g[i];
     }
+    store_bf16<4>(out + base, v);
 }
 __global__ void vision_conv(const B *x, const B *weight, B *out, int h, int w) {
     int r = blockIdx.x, y = r / 4 / (w / 2) * 2 + r / 2 % 2, col = r / 4 % (w / 2) * 2 + r % 2;
@@ -61,10 +63,16 @@ __global__ void vision_rotate(B *qkv, const B *qg, const B *kg, int w) {
     p[0] = B(a * cs - b * sn);
     p[32] = B(b * cs + a * sn);
 }
-__global__ void vision_gate(B *gate, const B *up) {
-    int i = blockIdx.x * 256 + threadIdx.x;
-    float v = gate[i];
-    gate[i] = B(float(B(v / (1.f + expf(-v)))) * float(up[i]));
+__global__ void vision_gate(B *gate, const B *up, int groups) {
+    int i = (blockIdx.x * 256 + threadIdx.x) * 8;
+    if (i >= groups * 8)
+        return;
+    float g[8], u[8];
+    load_bf16<8>(gate + i, g);
+    load_bf16<8>(up + i, u);
+    for (int e = 0; e < 8; ++e)
+        g[e] = float(B(g[e] / (1.f + expf(-g[e])))) * u[e];
+    store_bf16<8>(gate + i, g);
 }
 __global__ void vision_bias(B *x, const B *bias, int width, bool gelu) {
     int i = blockIdx.x * 256 + threadIdx.x;
@@ -200,7 +208,7 @@ void vision_attention(int n, int w, B *x, const B *qg, const B *kg, B *out, cuda
     vision_flash<<<dim3((n + 63) / 64, 16), 128, 0, s>>>(x, out, n);
 }
 void vision_silu(int n, B *gate, const B *up, cudaStream_t s) {
-    vision_gate<<<n * 10, 256, 0, s>>>(gate, up);
+    vision_gate<<<(n * 320 + 255) / 256, 256, 0, s>>>(gate, up, n * 320);
 }
 void vision_project(int n, B *x, const B *bias, int width, bool gelu, cudaStream_t s) {
     vision_bias<<<n * width / 256, 256, 0, s>>>(x, bias, width, gelu);

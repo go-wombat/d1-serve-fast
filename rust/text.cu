@@ -78,112 +78,175 @@ __global__ void rotate(B *x, const B *qg, const B *kg, const int *ids, bool slid
     }
 }
 
-// Each query tile streams keys in chunks of at most 256. Keep a running
-// maximum, denominator and weighted values across chunks.
-template <bool Vision = false>
-__global__ void attend(const B *x, const int *ids, bool sliding, B *out, int valid = 0, int start = 0) {
-    constexpr int dim = Vision ? 64 : 128, stride = Vision ? 2048 : 3088;
-    using namespace nvcuda::wmma;
-    extern __shared__ __align__(32) unsigned char storage[];
-    __shared__ float peak[16], sum[16], rescale[16];
-    float *scores = reinterpret_cast<float *>(storage);
-    int m = start + gridDim.x * 16, width = min(m, 256), base = start + blockIdx.x * 16, h = blockIdx.y;
-    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    B *prob = reinterpret_cast<B *>(scores + 16 * max(width, 64));
-    const B *q = x + base * stride + h * dim, *k = x + 16 * dim + (h / (Vision ? 2 : 4)) * dim;
-    float acc[dim / 64][8] = {};
-    if (threadIdx.x < 16) {
-        peak[threadIdx.x] = -INFINITY;
-        sum[threadIdx.x] = 0;
+// One m16n8k16 BF16 tensor-core product with FP32 sums, and a BF16 pair packed for its operands.
+__device__ __forceinline__ void mma16816(float *c, const unsigned *a, unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ unsigned bf16x2(float lo, float hi) {
+    __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<unsigned *>(&v);
+}
+
+// ldmatrix: four 8x8 BF16 matrices from shared memory into m16n8k16 fragments, as stored or transposed;
+// and an asynchronous 16-byte copy from global to shared memory, zero-filled when invalid.
+__device__ __forceinline__ void ldsm4(unsigned *r, const B *p) {
+    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+__device__ __forceinline__ void ldsm4t(unsigned *r, const B *p) {
+    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+__device__ __forceinline__ void copy16(B *dst, const B *src, bool valid) {
+    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src),
+                 "r"(valid ? 16 : 0));
+}
+
+// FlashAttention-2 for the language layers on BF16 tensor cores, with head size 128 and 16 query
+// heads over 4 key/value heads. A query sees the keys of its sequence; in sliding layers only itself
+// and the 255 before it, in full layers all but other questions' rows. The sigmoid gate scales the
+// output.
+__global__ void __launch_bounds__(128)
+    text_flash(const B *x, const int *ids, bool sliding, B *out, int m, int start) {
+    constexpr int T = 64, P = 136; // keys per tile; padded rows keep ldmatrix free of bank conflicts
+    __shared__ __align__(16) B ks[T * P], vs[T * P];
+    __shared__ int groups[T];
+    int h = blockIdx.y, kv = h / 4, warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4,
+        t = lane % 4;
+    int base = start + blockIdx.x * 64, row[2] = {base + warp * 16 + g, base + warp * 16 + g + 8};
+    const unsigned *words = reinterpret_cast<const unsigned *>(x);
+    unsigned q[8][4]; // the warp's 16 queries as the A operand, one register set per 16 of the 128
+                      // dimensions
+    int first[2], end[2], group[2];
+    for (int i = 0; i < 2; ++i) {
+        bool valid = row[i] < m;
+        first[i] = valid ? ids[1 + 4 * row[i] + 1] : 0;
+        end[i] = valid ? ids[1 + 4 * row[i] + 2] : 0;
+        group[i] = valid ? ids[1 + 4 * row[i] + 3] : 0;
     }
-    int first = Vision ? 0 : ids[1 + 4 * base + 1],
-        last = Vision ? valid : ids[1 + 4 * (base + 15) + 2];
+    for (int j = 0; j < 8; ++j) {
+        int col = h * 128 + 16 * j + 2 * t;
+        for (int i = 0; i < 2; ++i) {
+            q[j][i] = row[i] < m ? words[(row[i] * 3088 + col) / 2] : 0;
+            q[j][i + 2] = row[i] < m ? words[(row[i] * 3088 + col + 8) / 2] : 0;
+        }
+    }
+    // Packed sequences are contiguous. Only the first and last row determine the tile bounds.
+    int from = ids[1 + 4 * base + 1], to = ids[1 + 4 * min(base + 63, m - 1) + 2];
     if (sliding) {
-        first = max(first, base - 255);
-        last = min(last, base + 16);
+        from = max(from, base - 255);
+        to = min(to, base + 64);
     }
-    // Keep the original softmax chunks and lane assignments. Trim only keys
-    // masked for all 16 queries, in whole WMMA tiles (32 keys on the left).
-    for (int chunk = first / width * width; chunk < last; chunk += width) {
-        int offset = Vision ? chunk : max(chunk, first / 32 * 32);
-        int end = Vision ? m : (last + 15) / 16 * 16;
-        int span = min(chunk + width, end) - offset;
-        for (int key = warp * 16; key < span; key += 64) {
-            fragment<accumulator, 16, 16, 16, float> dot;
-            fill_fragment(dot, 0.f);
-            for (int j = 0; j < dim; j += 16) {
-                fragment<matrix_a, 16, 16, 16, B, row_major> a;
-                fragment<matrix_b, 16, 16, 16, B, col_major> b;
-                load_matrix_sync(a, q + j, stride);
-                load_matrix_sync(b, k + (offset + key) * stride + j, stride);
-                mma_sync(dot, a, b, dot);
-            }
-            store_matrix_sync(scores + key, dot, width, mem_row_major);
+    float o[16][4] = {}, peak[2] = {-INFINITY, -INFINITY}, sum[2] = {};
+    const float scale = 0.08838834764831845f * 1.4426950408889634f; // 1 / sqrt(128), for exp2
+    // Stage V while computing QK, then stage the next K during softmax and PV.
+    auto load = [&](B *tile, int key0, int col) {
+        for (int i = threadIdx.x; i < T * 16; i += 128) {
+            int r = i / 16, c = i % 16 * 8, key = key0 + r;
+            copy16(tile + r * P + c, x + min(key, to - 1) * 3088 + col + kv * 128 + c, key < to);
         }
+        asm volatile("cp.async.commit_group;");
+    };
+    load(ks, from, 2048);
+    for (int key0 = from; key0 < to; key0 += T) {
+        // Finish reading the previous V before replacing it.
         __syncthreads();
-        for (int i = warp; i < 16; i += 4) {
-            int r = base + i;
-            const int *meta = Vision ? nullptr : ids + 1 + 4 * r;
-            float high = peak[i];
-            for (int j = lane; j < span; j += 32) {
-                int key = offset + j, other = Vision ? 0 : ids[1 + 4 * key + 3];
-                bool visible = Vision ? key < valid
-                                      : key >= meta[1] && key < meta[2] &&
-                                            (sliding ? key <= r && key > r - 256
-                                                     : !meta[3] || !other || meta[3] == other);
-                float v = visible ? scores[i * width + j] * (Vision ? 0.125f : 0.08838834764831845f)
-                                  : -INFINITY;
-                scores[i * width + j] = v;
-                high = fmaxf(high, v);
+        load(vs, key0, 2560);
+        if (threadIdx.x < T)
+            groups[threadIdx.x] = key0 + threadIdx.x < to ? ids[1 + 4 * (key0 + threadIdx.x) + 3] : 0;
+        asm volatile("cp.async.wait_group 1;");
+        __syncthreads();
+        float s[8][4] =
+            {}; // scores for keys 8b..8b+7: rows g (0, 1) and g + 8 (2, 3), keys 2t and 2t + 1
+        for (int b = 0; b < 8; ++b)
+            for (int j = 0; j < 8; j += 2) {
+                unsigned k[4]; // keys 8b..8b+7: dimensions 16j.., 16j+8.., 16(j+1).., 16(j+1)+8..
+                ldsm4(k, ks + (8 * b + lane % 8) * P + 16 * (j + lane / 16) + 8 * (lane / 8 % 2));
+                mma16816(s[b], q[j], k[0], k[1]);
+                mma16816(s[b], q[j + 1], k[2], k[3]);
             }
-            for (int d = 16; d; d /= 2)
-                high = fmaxf(high, __shfl_xor_sync(0xffffffff, high, d));
-            float factor = high == peak[i] ? 1.f : expf(peak[i] - high), mass = 0;
-            for (int j = lane; j < span; j += 32) {
-                float v = high == -INFINITY ? 0.f : expf(scores[i * width + j] - high);
-                prob[i * width + j] = B(v);
-                mass += v;
-            }
-            mass = warp_sum(mass);
-            __syncwarp();
-            if (!lane) {
-                rescale[i] = factor;
-                sum[i] = sum[i] * factor + mass;
-                peak[i] = high;
-            }
+        __syncthreads();
+        if (key0 + T < to)
+            load(ks, key0 + T, 2048);
+        else
+            asm volatile("cp.async.commit_group;");
+        float high[2] = {peak[0], peak[1]};
+        // Shared state sees every key in its sequence, including question rows.
+        bool dense = !sliding && first[0] <= key0 && key0 + T <= end[0] && first[1] == first[0] &&
+                     end[1] == end[0] && !group[0] && !group[1];
+        if (!dense) {
+            for (int b = 0; b < 8; ++b)
+                for (int e = 0; e < 4; ++e) {
+                    int i = e / 2, r = row[i], local = 8 * b + 2 * t + (e & 1), key = key0 + local;
+                    int other = groups[local];
+                    if (key >= to || key < first[i] || key >= end[i] ||
+                        (sliding ? key > r || key <= r - 256 : group[i] && other && group[i] != other))
+                        s[b][e] = -INFINITY;
+                }
         }
-        __syncthreads();
-        float *tile = scores + warp * 256;
-        for (int part = 0; part < dim / 64; ++part) {
-            int col = warp * 16 + part * 64;
-            fragment<accumulator, 16, 16, 16, float> value;
-            fill_fragment(value, 0.f);
-            for (int j = 0; j < span; j += 16) {
-                fragment<matrix_a, 16, 16, 16, B, row_major> a;
-                fragment<matrix_b, 16, 16, 16, B, row_major> b;
-                load_matrix_sync(a, prob + j, width);
-                load_matrix_sync(b, k + 512 + (offset + j) * stride + col, stride);
-                mma_sync(value, a, b, value);
+        for (int b = 0; b < 8; ++b)
+            for (int e = 0; e < 4; ++e) {
+                s[b][e] *= scale;
+                high[e / 2] = fmaxf(high[e / 2], s[b][e]);
             }
-            store_matrix_sync(tile, value, 16, mem_row_major);
-            __syncwarp();
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                int i = lane + 32 * j;
-                acc[part][j] = acc[part][j] * rescale[i / 16] + tile[i];
-            }
-            __syncwarp();
+        float factor[2];
+        for (int r = 0; r < 2; ++r) {
+            high[r] = fmaxf(high[r], __shfl_xor_sync(0xffffffff, high[r], 1));
+            high[r] = fmaxf(high[r], __shfl_xor_sync(0xffffffff, high[r], 2));
+            if (high[r] == -INFINITY)
+                high[r] = 0; // nothing visible yet: zero weights, not NaN
+            factor[r] = exp2f(peak[r] - high[r]);
+            peak[r] = high[r];
+            sum[r] *= factor[r];
         }
+        unsigned p[4][4]; // probabilities as the A operand over keys 16j..16j+15
+        for (int b = 0; b < 8; ++b) {
+            float v0 = exp2f(s[b][0] - high[0]), v1 = exp2f(s[b][1] - high[0]);
+            float v2 = exp2f(s[b][2] - high[1]), v3 = exp2f(s[b][3] - high[1]);
+            sum[0] += v0 + v1;
+            sum[1] += v2 + v3;
+            p[b / 2][b % 2 * 2] = bf16x2(v0, v1);
+            p[b / 2][b % 2 * 2 + 1] = bf16x2(v2, v3);
+        }
+        for (int d = 0; d < 16; ++d) {
+            o[d][0] *= factor[0];
+            o[d][1] *= factor[0];
+            o[d][2] *= factor[1];
+            o[d][3] *= factor[1];
+        }
+        asm volatile("cp.async.wait_group 1;");
         __syncthreads();
+        for (int d = 0; d < 16; d += 2)
+            for (int j = 0; j < 4; ++j) {
+                unsigned v[4]; // keys 16j.. and 16j+8.. for dimensions 8d.. and 8(d+1)..
+                ldsm4t(v, vs + (16 * j + 8 * (lane / 8 % 2) + lane % 8) * P + 8 * (d + lane / 16));
+                mma16816(o[d], p[j], v[0], v[1]);
+                mma16816(o[d + 1], p[j], v[2], v[3]);
+            }
     }
-    for (int part = 0; part < dim / 64; ++part)
-        for (int j = 0; j < 8; ++j) {
-            int i = lane + 32 * j, r = base + i / 16;
-            float gate = Vision ? 1.f : 1.f / (1.f + expf(-float(x[r * stride + 3072 + h])));
-            if (!Vision || r < valid)
-                out[(r - start) * (16 * dim) + h * dim + warp * 16 + part * 64 + i % 16] =
-                    float(B(acc[part][j] / sum[i / 16])) * gate;
+    for (int i = 0; i < 2; ++i) {
+        sum[i] += __shfl_xor_sync(0xffffffff, sum[i], 1);
+        sum[i] += __shfl_xor_sync(0xffffffff, sum[i], 2);
+        if (row[i] >= m)
+            continue;
+        float gate = 1.f / (1.f + expf(-float(x[row[i] * 3088 + 3072 + h])));
+        float total = sum[i] > 0 ? sum[i] : 1.f; // rows that see no key stay zero
+        for (int d = 0; d < 16; ++d) {
+            int col = h * 128 + 8 * d + 2 * t;
+            *reinterpret_cast<__nv_bfloat162 *>(out + (row[i] - start) * 2048 + col) =
+                __floats2bfloat162_rn(float(B(o[d][2 * i] / total)) * gate,
+                                      float(B(o[d][2 * i + 1] / total)) * gate);
         }
+    }
 }
 
 __global__ void readout(int m, const B *h, const B *g, const B *table, const int *ids,
@@ -263,8 +326,7 @@ void text_conv(int m, const B *x, const B *w, const int *ids, int start, B *out,
 void text_attention(int m, B *x, const B *qg, const B *kg, const int *ids, int sliding, int start, B *out,
                     cudaStream_t s) {
     rotate<<<dim3(m, 5), 128, 0, s>>>(x, qg, kg, ids, sliding);
-    attend<false><<<dim3((m - start) / 16, 16), 128, 16 * (4 * max(min(m, 256), 64) + 2 * min(m, 256)), s>>>(
-        x, ids, sliding, out, 0, start);
+    text_flash<<<dim3((m - start + 63) / 64, 16), 128, 0, s>>>(x, ids, sliding, out, m, start);
 }
 void text_readout(int n, const B *h, const B *g, const B *table, const int *ids, float *out,
                   cudaStream_t s) {

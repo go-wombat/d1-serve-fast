@@ -2,7 +2,6 @@
 use super::*;
 
 extern "C" {
-    fn vision_pack(n: i32, k: i32, x: P, q: P, sc: P, s: P);
     fn vision_int8(m: i32, n: i32, k: i32, x: P, w: P, xs: P, ws: P, y: P, add: bool, s: P) -> i32;
     fn vision_input(n: i32, w: i32, rgb: P, second: i32, out: P, s: P);
     fn vision_normalize(n: i32, x: P, g: P, b: P, out: P, s: P);
@@ -10,6 +9,11 @@ extern "C" {
     fn vision_attention(n: i32, w: i32, x: P, qg: P, kg: P, out: P, s: P);
     fn vision_silu(n: i32, both: P, out: P, s: P);
     fn vision_project(n: i32, x: P, bias: P, width: i32, gelu: bool, s: P);
+    fn vision_normalize_int8(n: i32, x: P, g: P, q: P, scales: P, s: P);
+    fn vision_quantize_rows(n: i32, x: P, q: P, scales: P, s: P);
+    fn vision_silu_int8(n: i32, both: P, q: P, scales: P, s: P);
+    #[cfg(d1_orin)]
+    fn bf16_mm(m: i32, n: i32, k: i32, x: P, w: P, out: P, stride: i32, add: bool, s: P) -> i32;
 }
 
 fn resize(rgb: &image::RgbImage, w: u32, h: u32) -> Result<image::RgbImage, String> {
@@ -91,17 +95,22 @@ impl Picture {
         })
     }
 }
+// A projection's weights in BF16, or in INT8 with their scales (D1_VISION_INT8).
+struct Linear {
+    w: Matrix,
+    int8: bool,
+}
 enum Operator {
-    Conv { input: Matrix, kernel: Device },
-    Attention { qkv: Matrix, qg: Device, kg: Device },
+    Conv { input: Linear, kernel: Device },
+    Attention { qkv: Linear, qg: Device, kg: Device },
 }
 struct Layer {
     norm: Device,
     op: Operator,
-    out: Matrix,
+    out: Linear,
     ffn: Device,
-    gate_up: Matrix,
-    down: Matrix,
+    gate_up: Linear,
+    down: Linear,
 }
 struct Int8Work {
     q: Device,
@@ -149,42 +158,50 @@ pub(super) struct Vision {
 }
 impl Drop for Vision {
     fn drop(&mut self) {
-        unsafe { blas_close(self.handle) }
+        if !self.handle.is_null() {
+            unsafe { blas_close(self.handle) }
+        }
     }
 }
 impl Vision {
-    pub(super) fn load(path: &CString, stream: P, n: usize, int8: bool) -> Self {
+    // groups: D1_VISION_INT8, see Engine::vision_int8.
+    pub(super) fn load(path: &CString, stream: P, n: usize, groups: &str) -> Self {
         let f = File(unsafe { gpu::weights_open(path.as_ptr()) });
         assert!(!f.0.is_null(), "cannot open vision checkpoint");
+        // The Orin build multiplies in CUTLASS (bf16.cu) and does not load cuBLAS.
         let mut handle = null_mut();
-        unsafe { check(blas_open(&mut handle, stream)) }
+        if !cfg!(d1_orin) {
+            unsafe { check(blas_open(&mut handle, stream)) }
+        }
         let tower = |name: &str, shape: &[usize]| {
             f.named(&format!("model.vision_tower.{name}.weight"), shape)
         };
         let proj = |name: &str, shape: &[usize]| {
             f.named(&format!("model.multi_modal_projector.{name}"), shape)
         };
-        let precision = if int8 {
-            Precision::Int8
-        } else {
-            Precision::Bf16
-        };
+        let int8 = |group: &str| groups == "1" || groups.split(',').any(|g| g == group);
         let mut layers = vec![];
         for i in 0..14 {
             let t = |name: &str, shape: &[usize]| tower(&format!("layers.{i}.{name}"), shape);
-            let matrix = |names: &[&str], rows, cols| {
-                f.matrix(
+            let matrix = |group: &str, names: &[&str], rows, cols| Linear {
+                w: f.matrix(
                     &format!("model.vision_tower.layers.{i}"),
                     names,
                     rows,
                     cols,
-                    precision,
-                )
+                    if int8(group) {
+                        Precision::Int8
+                    } else {
+                        Precision::Bf16
+                    },
+                ),
+                int8: int8(group),
             };
             let (op, out) = if i >= 2 && i % 2 == 0 {
                 (
                     Operator::Attention {
                         qkv: matrix(
+                            "qkv",
                             &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
                             2048,
                             1024,
@@ -192,15 +209,15 @@ impl Vision {
                         qg: t("self_attn.q_layernorm", &[64]),
                         kg: t("self_attn.k_layernorm", &[64]),
                     },
-                    matrix(&["self_attn.out_proj"], 1024, 1024),
+                    matrix("out", &["self_attn.out_proj"], 1024, 1024),
                 )
             } else {
                 (
                     Operator::Conv {
-                        input: matrix(&["conv.in_proj"], 3072, 1024),
+                        input: matrix("in", &["conv.in_proj"], 3072, 1024),
                         kernel: t("conv.spatial_conv", &[1024, 1, 3, 3]),
                     },
-                    matrix(&["conv.out_proj"], 1024, 1024),
+                    matrix("out", &["conv.out_proj"], 1024, 1024),
                 )
             };
             layers.push(Layer {
@@ -208,15 +225,15 @@ impl Vision {
                 op,
                 out,
                 ffn: t("ffn_norm", &[1024]),
-                gate_up: matrix(&["feed_forward.w1", "feed_forward.w3"], 5120, 1024),
-                down: matrix(&["feed_forward.w2"], 1024, 2560),
+                gate_up: matrix("gateup", &["feed_forward.w1", "feed_forward.w3"], 5120, 1024),
+                down: matrix("down", &["feed_forward.w2"], 1024, 2560),
             });
             unsafe { gpu::discard_pages(f.0) }
         }
         Self {
             handle,
             stream,
-            work: Workspace::new(n, int8),
+            work: Workspace::new(n, groups != "0"),
             layers,
             patch: tower("patchifier", &[1024, 1536]),
             norm: tower("embedding_norm", &[1024]),
@@ -243,25 +260,42 @@ impl Vision {
             self.work.b.0,
         );
         let mm = |m, n, k, input, w: &Device, out, stride, add| {
-            check(blas_mm(self.handle, m, n, k, input, w.0, out, stride, add))
+            #[cfg(d1_orin)]
+            let rc = bf16_mm(m, n, k, input, w.0, out, stride, add, s);
+            #[cfg(not(d1_orin))]
+            let rc = blas_mm(self.handle, m, n, k, input, w.0, out, stride, add);
+            check(rc)
         };
-        let project = |w: &Matrix, input: P, out: P, add: bool| {
-            let Some(work) = &self.work.int8 else {
+        let (q, sc) = match &self.work.int8 {
+            Some(work) => (work.q.0, work.scales.0),
+            None => (null_mut(), null_mut()),
+        };
+        // An INT8 projection reads the rows last quantized into q, not its BF16 input.
+        let project = |l: &Linear, input: P, out: P, add: bool| {
+            let w = &l.w;
+            if !l.int8 {
                 return mm(n, w.n, w.k, input, &w.data, out, w.n, add);
-            };
-            vision_pack(n, w.k, input, work.q.0, work.scales.0, s);
+            }
             check(vision_int8(
                 n,
                 w.n,
                 w.k,
-                work.q.0,
+                q,
                 w.data.0,
-                work.scales.0,
+                sc,
                 w.data.0.byte_add((w.n * w.k) as usize),
                 out,
                 add,
                 s,
             ));
+        };
+        // Each norm writes what its projection reads: BF16 rows, or INT8 rows and scales.
+        let norm = |gain: &Device, int8: bool| {
+            if int8 {
+                vision_normalize_int8(n, h, gain.0, q, sc, s)
+            } else {
+                vision_normalize(n, h, gain.0, null_mut(), x, s)
+            }
         };
         check(cudaMemcpyAsync(
             rgb,
@@ -285,7 +319,11 @@ impl Vision {
         mm(n, 1024, 1536, a, &self.patch, h, 1024, false);
         vision_normalize(n, h, self.norm.0, null_mut(), h, s);
         for layer in &self.layers {
-            vision_normalize(n, h, layer.norm.0, null_mut(), x, s);
+            let mix = match &layer.op {
+                Operator::Conv { input, .. } => input,
+                Operator::Attention { qkv, .. } => qkv,
+            };
+            norm(&layer.norm, mix.int8);
             match &layer.op {
                 Operator::Conv { input, kernel } => {
                     project(input, x, a, false);
@@ -296,10 +334,17 @@ impl Vision {
                     vision_attention(n, p.w, a, qg.0, kg.0, x, s);
                 }
             }
+            if layer.out.int8 {
+                vision_quantize_rows(n, x, q, sc, s);
+            }
             project(&layer.out, x, h, true);
-            vision_normalize(n, h, layer.ffn.0, null_mut(), x, s);
+            norm(&layer.ffn, layer.gate_up.int8);
             project(&layer.gate_up, x, a, false);
-            vision_silu(n, a, b, s);
+            if layer.down.int8 {
+                vision_silu_int8(n, a, q, sc, s);
+            } else {
+                vision_silu(n, a, b, s);
+            }
             project(&layer.down, b, h, true);
         }
         vision_normalize(n, h, self.gain.0, self.bias.0, x, s);

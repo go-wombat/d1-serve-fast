@@ -15,28 +15,28 @@ __global__ void patchify(const unsigned char *rgb, B *out, int w, int second) {
         out[dst + 256] = B((float(rgb[pixel + second]) - 127.5f) / 127.5f);
     }
 }
-template <int N> __device__ __forceinline__ void load_bf16(const B *p, float *v) {
-    using V = std::conditional_t<N == 8, uint4, uint2>;
-    V u = *reinterpret_cast<const V *>(p);
-    auto h = reinterpret_cast<const __nv_bfloat162 *>(&u);
-#pragma unroll
-    for (int i = 0; i < N / 2; ++i) {
-        float2 f = __bfloat1622float2(h[i]);
-        v[2 * i] = f.x;
-        v[2 * i + 1] = f.y;
-    }
+// D1_VISION_INT8: rows quantized as the language model's (BF16 values, one symmetric scale per row, |q| <= 127).
+template <int Threads>
+__device__ float row_scale(float peak) {
+    __shared__ unsigned maxima[32];
+    unsigned m = __reduce_max_sync(0xffffffff, __float_as_uint(peak));
+    if (!(threadIdx.x & 31)) maxima[threadIdx.x / 32] = m;
+    __syncthreads();
+    m = __reduce_max_sync(0xffffffff, (threadIdx.x & 31) < Threads / 32 ? maxima[threadIdx.x & 31] : 0u);
+    return fmaxf(__uint_as_float(m), 1.e-12f) / 127.f;
 }
-template <int N> __device__ __forceinline__ void store_bf16(B *p, const float *v) {
-    using V = std::conditional_t<N == 8, uint4, uint2>;
-    V u;
-    auto h = reinterpret_cast<__nv_bfloat162 *>(&u);
-#pragma unroll
-    for (int i = 0; i < N / 2; ++i)
-        h[i] = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
-    *reinterpret_cast<V *>(p) = u;
+template <int N>
+__device__ __forceinline__ void store_int8(signed char *q, const float *v, float scale) {
+    unsigned word[N / 4] = {};
+    for (int e = 0; e < N; ++e)
+        word[e / 4] |= unsigned(__float2int_rn(v[e] / scale) & 0xff) << 8 * (e % 4);
+    if constexpr (N == 4) *reinterpret_cast<unsigned *>(q) = word[0];
+    else *reinterpret_cast<uint2 *>(q) = make_uint2(word[0], word[1]);
 }
-
-__global__ void vision_norm(const B *x, const B *gain, const B *bias, B *out) {
+// With Quantize, the norm writes what an INT8 projection reads: INT8 rows and their scales.
+template <bool Quantize = false>
+__global__ void vision_norm(const B *x, const B *gain, const B *bias, B *out, signed char *q = nullptr,
+                            float *scales = nullptr) {
     int c = threadIdx.x * 4, base = blockIdx.x * 1024 + c;
     float v[4], g[4], b[4], mean = 0, ss = 0;
     load_bf16<4>(x + base, v);
@@ -56,7 +56,26 @@ __global__ void vision_norm(const B *x, const B *gain, const B *bias, B *out) {
         float n = (v[i] - mean) * inv;
         v[i] = bias ? n * g[i] + b[i] : float(B(n)) * g[i];
     }
-    store_bf16<4>(out + base, v);
+    if constexpr (Quantize) {
+        float peak = 0;
+        for (int i = 0; i < 4; ++i)
+            peak = fmaxf(peak, fabsf(v[i] = float(B(v[i]))));
+        float scale = row_scale<256>(peak);
+        if (!threadIdx.x) scales[blockIdx.x] = scale;
+        store_int8<4>(q + base, v, scale);
+    } else {
+        store_bf16<4>(out + base, v);
+    }
+}
+__global__ void vision_quantize(const B *x, signed char *q, float *scales) {
+    int base = blockIdx.x * 1024 + threadIdx.x * 8;
+    float v[8], peak = 0;
+    load_bf16<8>(x + base, v);
+    for (int e = 0; e < 8; ++e)
+        peak = fmaxf(peak, fabsf(v[e]));
+    float scale = row_scale<128>(peak);
+    if (!threadIdx.x) scales[blockIdx.x] = scale;
+    store_int8<8>(q + base, v, scale);
 }
 // A thread takes four channels: their 36 weights are contiguous, and each tap reads four values at
 // once.
@@ -106,6 +125,18 @@ __global__ void vision_gate(const B *both, B *out) {
     for (int j = 0; j < 8; j++)
         g[j] = float(B(g[j] / (1.f + expf(-g[j])))) * u[j];
     store_bf16<8>(out + i, g);
+}
+// SwiGLU for an INT8 down projection: a row of 2,560 products, eight per thread.
+__global__ void vision_gate_int8(const B *both, signed char *q, float *scales) {
+    int r = blockIdx.x, c = threadIdx.x * 8;
+    float g[8], u[8], peak = 0;
+    load_bf16<8>(both + r * 5120 + c, g);
+    load_bf16<8>(both + r * 5120 + 2560 + c, u);
+    for (int e = 0; e < 8; ++e)
+        peak = fmaxf(peak, fabsf(g[e] = float(B(float(B(g[e] / (1.f + expf(-g[e])))) * u[e]))));
+    float scale = row_scale<320>(peak);
+    if (!threadIdx.x) scales[r] = scale;
+    store_int8<8>(q + r * 2560 + c, g, scale);
 }
 __global__ void vision_bias(B *x, const B *bias, int width, bool gelu) {
     int i = blockIdx.x * 256 + threadIdx.x;
@@ -219,25 +250,6 @@ __global__ void __launch_bounds__(128) vision_flash(const B *x, B *out, int n) {
     }
 }
 
-// INT8 per input row, with one FP32 scale for the CUTLASS epilogue.
-__global__ void vision_quantize(const B *x, signed char *q, float *scale, int k) {
-    int r = blockIdx.x, t = threadIdx.x;
-    __shared__ unsigned peaks[8];
-    float high = 0;
-    for (int j = t; j < k; j += 256)
-        high = fmaxf(high, fabsf(float(x[r * k + j])));
-    unsigned peak = __reduce_max_sync(0xffffffff, __float_as_uint(high));
-    if (!(t % 32))
-        peaks[t / 32] = peak;
-    __syncthreads();
-    peak = __reduce_max_sync(0xffffffff, (t % 32) < 8 ? peaks[t % 32] : 0u);
-    high = __uint_as_float(peak);
-    float sc = high > 0 ? high / 127.f : 1.f;
-    if (!t)
-        scale[r] = sc;
-    for (int j = t; j < k; j += 256)
-        q[r * k + j] = __float2int_rn(float(x[r * k + j]) / sc);
-}
 extern "C" {
 int blas_open(cublasHandle_t *handle, cudaStream_t s) {
     auto rc = cublasCreate(handle);
@@ -271,7 +283,13 @@ void vision_silu(int n, const B *both, B *out, cudaStream_t s) {
 void vision_project(int n, B *x, const B *bias, int width, bool gelu, cudaStream_t s) {
     vision_bias<<<n * width / 256, 256, 0, s>>>(x, bias, width, gelu);
 }
-void vision_pack(int n, int k, const B *x, signed char *q, float *sc, cudaStream_t s) {
-    vision_quantize<<<n, 256, 0, s>>>(x, q, sc, k);
+void vision_normalize_int8(int n, const B *x, const B *g, signed char *q, float *scales, cudaStream_t s) {
+    vision_norm<true><<<n, 256, 0, s>>>(x, g, nullptr, nullptr, q, scales);
+}
+void vision_quantize_rows(int n, const B *x, signed char *q, float *scales, cudaStream_t s) {
+    vision_quantize<<<n, 128, 0, s>>>(x, q, scales);
+}
+void vision_silu_int8(int n, const B *both, signed char *q, float *scales, cudaStream_t s) {
+    vision_gate_int8<<<n, 320, 0, s>>>(both, q, scales);
 }
 }

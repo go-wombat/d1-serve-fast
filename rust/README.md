@@ -6,18 +6,30 @@
 
 ### GPU selection
 
-One Linux x86-64 image selects its language kernels from the visible GPU at startup. `GET /health` reports `sm` (for example, 86 means compute capability 8.6) and `precision`. The vision encoder stays BF16. Choose a mode with `D1_PRECISION` in the worker environment or the supplied Compose file.
+One Linux x86-64 image selects its language kernels from the visible GPU at startup. `GET /health` reports `sm` (for example, 86 means compute capability 8.6) and `precision`. `D1_VISION_INT8` picks the vision tower's INT8 projections: all of them by default on SM120, none on other desktop GPUs, the MLP on the Orin. Choose a mode with `D1_PRECISION` in the worker environment or the supplied Compose file.
 
 | Setting | Execution |
 |---|---|
 | `auto` (default) | FP8 on SM120, rowwise INT8 elsewhere from SM80 onward |
-| `int8` | cuBLAS W8A8 with INT32 accumulation and per-row scales |
+| `int8` | CUTLASS W8A8 with INT32 accumulation and per-row scales applied in the epilogue |
 | `bf16` | Unquantized checkpoint matrices with cuBLAS and FP32 accumulation |
 | `fp8` | SM120 only, with optional `D1_NVFP4_MLP=1` |
 
 The shared kernels include native code for SM80, SM89, SM90, SM100 and SM120 plus compute_80 PTX. Under [NVIDIA's binary compatibility rules](https://docs.nvidia.com/cuda/blackwell-compatibility-guide/index.html), SM86 can use SM80 code. The specialized CUTLASS and NVFP4 objects remain SM120a-only. Explicitly incompatible precision settings fail before weight loading. A CUDA 13 compatible driver and enough GPU memory are required. This image does not cover pre-Ampere GPUs, AMD, Apple Silicon or ARM hosts.
 
-**Hardware verification:** RTX PRO 2000 Blackwell only for this native build. The binary targets above were inspected with CUDA 13 cuobjdump. A forced PTX JIT INT8 request also succeeded on the RTX. Cross-generation timings in the older Python benchmarks do not verify the Rust worker.
+**Hardware verification:** RTX PRO 6000 Blackwell (SM120), H100 NVL (SM90), RTX 4090 (SM89), A40 (SM86), A100 (SM80) and the Jetson Orin Nano (SM87, below).
+
+Median request time on synthetic sets, `1c0940b` → this build:
+
+| GPU | 200 short texts | 120 long texts | 88 pictures | 50 box questions |
+|---|---:|---:|---:|---:|
+| A40 | 6.5 → 5.7 ms (**×1.13**) | 93.1 → 58.5 ms (**×1.59**) | 89.3 → 71.9 ms (**×1.24**) | 20.4 → 15.8 ms (**×1.29**) |
+| RTX 4090 | 3.2 → 2.6 ms (**×1.25**) | 37.0 → 23.5 ms (**×1.57**) | 42.6 → 35.0 ms (**×1.22**) | 9.3 → 8.0 ms (**×1.17**) |
+| A100 | 4.3 → 3.7 ms (**×1.14**) | 47.5 → 27.4 ms (**×1.74**) | 46.2 → 36.2 ms (**×1.28**) | 11.5 → 10.7 ms (**×1.07**) |
+| H100 NVL | 2.8 → 2.5 ms (**×1.11**) | 25.9 → 20.3 ms (**×1.28**) | 25.9 → 23.5 ms (**×1.11**) | 6.8 → 6.0 ms (**×1.15**) |
+| RTX PRO 6000 | 3.5 → 3.3 ms (**×1.06**) | 18.2 → 17.7 ms (**×1.03**) | 20.7 → 20.1 ms (**×1.03**) | 7.2 → 6.9 ms (**×1.04**) |
+
+Outside SM120 the gain comes from the CUTLASS INT8 projections ([int8.cu](int8.cu)) in place of cuBLAS INT32 output and a rescaling pass.
 
 ### Build
 
@@ -70,6 +82,61 @@ Extraction keeps the source text when normalization returns null. Units are labe
 For an estimate, add `"range": [0, 40], "step": 1` to a number question. The worker scores up to 128 evenly spaced values and returns the median and calibrated 10th and 90th percentiles. Omitting the step uses 128 values.
 
 Each question set shares the state prefix. The checkpoint sets the number of questions per set. Each set must fit 8,192 tokens including prompt formatting and 262,144 output logits. Tiled attention streams keys. The GPU workspace grows on demand and stays allocated for reuse.
+
+### Jetson Orin Nano
+
+The same worker runs on a Jetson Orin Nano 8 GB (SM87, JetPack 6, CUDA 12.6) with INT8 language projections and an INT8 MLP in the vision encoder. Build on the device with Rust 1.88 and CUTLASS 4.3.3:
+
+```sh
+export CUTLASS=/path/to/cutlass-4.3.3 D1_ARCH=sm87 PATH="/usr/local/cuda/bin:$PATH"
+RUSTFLAGS="-L native=/usr/local/cuda/lib64" cargo build --release --locked --manifest-path rust/Cargo.toml --features native --bin d1-text
+LD_LIBRARY_PATH=/usr/local/cuda/lib64 rust/target/release/d1-text /models/checkpoint --listen 127.0.0.1:18080
+```
+
+Box questions on the Orin against the checkpoint's own engine (stock) and the Python recipe (branch `orin-recipe`):
+
+| Box question | Stock | Recipe | Rust |
+|---|---:|---:|---:|
+| 640×512 frame | 399 ms | 191 ms | **118 ms** |
+| 960×576 frame | 610 ms | 398 ms | **195 ms** |
+| 1280×720 frame | 888 ms | 489 ms | **325 ms** |
+| 384×384 crop | 233 ms | 117 ms | **62 ms** |
+| Memory | | | **2.58 GB** |
+
+| 52 crops with true boxes | Stock | Recipe | Rust |
+|---|---:|---:|---:|
+| IoU with the true box | 0.557 | 0.560 | 0.559 |
+| Presence answers differing from stock | | 0 | 0 |
+| IoU with stock | | 0.969 | 0.969 |
+
+On the 90 frames one presence answer differs from stock; IoU with stock is 0.976.
+
+Changes made for the Orin:
+
+- INT8 projections in CUTLASS with both scales applied in the epilogue ([int8.cu](int8.cu)): about 20 TOPS on d1's shapes, against 15.4 for cuBLAS INT8.
+- INT8 activations rounded to BF16 where the model rounds, after RMSNorm and SwiGLU.
+- FlashAttention-2 for the vision tower ([vision.cu](vision.cu)): 1.3 ms per layer instead of 10.4 ms.
+- FlashAttention-2 for the language layers with d1's visibility rules and output gate ([text.cu](text.cu)): 0.52 ms per full-attention layer instead of 3.1 ms.
+- Row and elementwise kernels read and write eight BF16 values per access: a frame 168 → 154 ms, then 138 → 134 ms with the convolutions.
+- CUTLASS instead of cuBLAS for the vision tower's BF16 projections ([bf16.cu](bf16.cu)): a frame 154 → 148 ms, a crop 85 → 75 ms, 115 MB less memory.
+- The vision tower's MLP in INT8 as the language model's, the residual added in the CUTLASS epilogue: a frame 132 → 118 ms, a crop 69 → 62 ms, 100 MB less memory.
+- The loader drops the checkpoint from the file cache, which on the Jetson shares memory with the GPU.
+
+A frame is GPU-bound: three quarters of it are matrix products at about 60% of the Orin's tensor-core peak.
+
+`D1_VISION_INT8` chooses the vision tower's INT8 projections: `0` none, `gateup,down` its MLP (the Orin's default), `1` all of them.
+
+| Box question | `D1_VISION_INT8=0` | Default | `D1_VISION_INT8=1` |
+|---|---:|---:|---:|
+| 640×512 frame | 132 ms | **118 ms** | **113 ms** |
+| 960×576 frame | 217 ms | **195 ms** | **189 ms** |
+| 1280×720 frame | 358 ms | **325 ms** | **314 ms** |
+| 384×384 crop | 69 ms | **62 ms** | **60 ms** |
+| Presence answers differing from stock, of 142 | 1 | 1 | 3 |
+| IoU with stock, crops / frames | 0.970 / 0.978 | 0.969 / 0.976 | 0.971 / 0.980 |
+| Memory | 2.68 GB | **2.58 GB** | **2.54 GB** |
+
+Loading takes about 46 s, reading the checkpoint from the SD card.
 
 ### Images
 

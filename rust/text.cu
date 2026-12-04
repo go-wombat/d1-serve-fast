@@ -2,6 +2,7 @@
 // Input layout: readout count, (token, sequence start, end, question) per row,
 // then (answer row, vocabulary id) per logit. Question zero is shared state.
 #include <cuda_bf16.h>
+#include <type_traits>
 using B = __nv_bfloat16;
 
 __device__ float warp_sum(float x) {
@@ -26,30 +27,69 @@ __global__ void embed(const int *ids, const B *table, B *h) {
         h[r * 2048 + j] = table[ids[1 + 4 * r] * 2048 + j];
 }
 
-__global__ void residual(B *h, const B *x, const B *gain) {
-    int base = blockIdx.x * 2048;
-    float ss = 0;
-    for (int j = threadIdx.x; j < 2048; j += 256) {
-        float v = x[base + j];
-        ss += v * v;
+// Four or eight BF16 values through one 8- or 16-byte access: the scalar loops reached about a quarter of the
+// Orin's memory bandwidth.
+template <int N>
+__device__ __forceinline__ void load_bf16(const B *p, float *v) {
+    using V = std::conditional_t<N == 8, uint4, uint2>;
+    V u = *reinterpret_cast<const V *>(p);
+    auto h = reinterpret_cast<const __nv_bfloat162 *>(&u);
+#pragma unroll
+    for (int i = 0; i < N / 2; ++i) {
+        float2 f = __bfloat1622float2(h[i]);
+        v[2 * i] = f.x;
+        v[2 * i + 1] = f.y;
     }
-    float inv = rsqrtf(sum256(ss) / 2048.f + 1.e-5f);
-    for (int j = threadIdx.x; j < 2048; j += 256)
-        h[base + j] = float(h[base + j]) + float(x[base + j]) * inv * float(gain[j]);
+}
+template <int N>
+__device__ __forceinline__ void store_bf16(B *p, const float *v) {
+    using V = std::conditional_t<N == 8, uint4, uint2>;
+    V u;
+    auto h = reinterpret_cast<__nv_bfloat162 *>(&u);
+#pragma unroll
+    for (int i = 0; i < N / 2; ++i)
+        h[i] = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
+    *reinterpret_cast<V *>(p) = u;
 }
 
+__global__ void residual(B *h, const B *x, const B *gain) {
+    int base = blockIdx.x * 2048 + threadIdx.x * 8;
+    float v[8], a[8], g[8], ss = 0;
+    load_bf16<8>(x + base, v);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        ss += v[i] * v[i];
+    float inv = rsqrtf(sum256(ss) / 2048.f + 1.e-5f);
+    load_bf16<8>(h + base, a);
+    load_bf16<8>(gain + threadIdx.x * 8, g);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        a[i] += v[i] * inv * g[i];
+    store_bf16<8>(h + base, a);
+}
+
+// A thread takes eight channels: their 56 weights are contiguous, and each tap reads eight values at once.
 __global__ void convolution(const B *x, const B *w, const int *ids, int start, B *out) {
-    int r = blockIdx.x, j = blockIdx.y * 256 + threadIdx.x;
-    float sum = 0;
+    int r = blockIdx.x, j = threadIdx.x * 8, first = ids[1 + 4 * (start + r) + 1];
+    float taps[56], sum[8] = {};
+    for (int i = 0; i < 7; ++i)
+        load_bf16<8>(w + j * 7 + 8 * i, taps + 8 * i);
 #pragma unroll
     for (int i = 0; i < 7; ++i) {
         int t = r + i - 6;
-        if (t >= 0 && start + t >= ids[1 + 4 * (start + r) + 1]) {
-            const B *p = x + t * 6144 + j;
-            sum += float(p[0]) * float(p[4096]) * float(w[j * 7 + i]);
+        if (t >= 0 && start + t >= first) {
+            float a[8], b[8];
+            load_bf16<8>(x + t * 6144 + j, a);
+            load_bf16<8>(x + t * 6144 + 4096 + j, b);
+            for (int c = 0; c < 8; ++c)
+                sum[c] += a[c] * b[c] * taps[c * 7 + i];
         }
     }
-    out[r * 2048 + j] = float(x[r * 6144 + 2048 + j]) * sum;
+    float gate[8];
+    load_bf16<8>(x + r * 6144 + 2048 + j, gate);
+    for (int c = 0; c < 8; ++c)
+        sum[c] = gate[c] * sum[c];
+    store_bf16<8>(out + r * 2048 + j, sum);
 }
 
 // Four warps normalize and rotate four heads in place. Full attention
@@ -322,7 +362,7 @@ void text_residual(int m, B *h, const B *x, const B *gain, cudaStream_t s) {
     residual<<<m, 256, 0, s>>>(h, x, gain);
 }
 void text_conv(int m, const B *x, const B *w, const int *ids, int start, B *out, cudaStream_t s) {
-    convolution<<<dim3(m, 8), 256, 0, s>>>(x, w, ids, start, out);
+    convolution<<<m, 256, 0, s>>>(x, w, ids, start, out);
 }
 void text_attention(int m, B *x, const B *qg, const B *kg, const int *ids, int sliding, int start, B *out,
                     cudaStream_t s) {
@@ -342,25 +382,51 @@ void text_readout(int n, const B *h, const B *g, const B *table, const int *ids,
 // The MLP down projection consumes SwiGLU directly.
 template<bool Gate>
 __global__ void int8_rows(const B *x, const B *gain, signed char *q, float *scales) {
-    constexpr int width = Gate ? 7680 : 2048;
+    // Eight values per access; a thread takes every 256th group of eight. All of a row's loads are issued before
+    // any arithmetic, which keeps enough memory requests in flight.
+    constexpr int width = Gate ? 7680 : 2048, groups = (width / 8 + 255) / 256;
     int r = blockIdx.x, t = threadIdx.x;
     x += r * (Gate ? 2 * width : width);
-    float values[width / 256], ss = 0;
+    uint4 raw[groups], up[Gate ? groups : 1];
 #pragma unroll
-    for (int i = 0; i < width / 256; ++i) {
-        int j = t + 256 * i;
-        float v = x[j];
-        if (Gate)
-            v = (v / (1.f + expf(-v))) * float(x[j + width]);
-        values[i] = v;
-        if (gain) ss += v * v;
+    for (int i = 0; i < groups; ++i) {
+        int j = (t + 256 * i) * 8;
+        if (j < width) {
+            raw[i] = *reinterpret_cast<const uint4 *>(x + j);
+            if (Gate) up[i] = *reinterpret_cast<const uint4 *>(x + j + width);
+        }
+    }
+    float values[groups][8] = {}, ss = 0;
+#pragma unroll
+    for (int i = 0; i < groups; ++i) {
+        if ((t + 256 * i) * 8 >= width) continue;
+        load_bf16<8>(reinterpret_cast<const B *>(&raw[i]), values[i]);
+        float u[8];
+        if (Gate) load_bf16<8>(reinterpret_cast<const B *>(&up[i]), u);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            float v = values[i][e];
+            // BF16 where the model rounds (SwiGLU, then RMSNorm below): on the Orin's boxes this matched the
+            // checkpoint's presence answers where FP32 here changed one in 52.
+            if (Gate)
+                v = float(B(float(B(v / (1.f + expf(-v)))) * u[e]));
+            values[i][e] = v;
+            if (gain) ss += v * v;
+        }
     }
     float inv = gain ? rsqrtf(sum256(ss) / width + 1.e-5f) : 1.f;
     float peak = 0;
 #pragma unroll
-    for (int i = 0; i < width / 256; ++i) {
-        if (gain) values[i] *= inv * float(gain[t + 256 * i]);
-        peak = fmaxf(peak, fabsf(values[i]));
+    for (int i = 0; i < groups; ++i) {
+        int j = (t + 256 * i) * 8;
+        if (j >= width) continue;
+        float g[8];
+        if (gain) load_bf16<8>(gain + j, g);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if (gain) values[i][e] = float(B(float(B(values[i][e] * inv)) * g[e]));
+            peak = fmaxf(peak, fabsf(values[i][e]));
+        }
     }
     __shared__ unsigned maxima[8];
     unsigned m = __reduce_max_sync(0xffffffff, __float_as_uint(peak));
@@ -370,13 +436,15 @@ __global__ void int8_rows(const B *x, const B *gain, signed char *q, float *scal
     float scale = fmaxf(__uint_as_float(m), 1.e-12f) / 127.f;
     if (!t) scales[r] = scale;
 #pragma unroll
-    for (int i = 0; i < width / 256; ++i)
-        q[r * width + t + 256 * i] = __float2int_rn(values[i] / scale);
-}
-
-__global__ void rescale_int8(int n, const int *acc, const float *xs, const float *ws, B *out) {
-    int j = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
-    if (j < n) out[r*n+j] = float(acc[r*n+j]) * xs[r] * ws[j];
+    for (int i = 0; i < groups; ++i) {
+        int j = (t + 256 * i) * 8;
+        if (j >= width) continue;
+        unsigned word[2] = {};
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+            word[e / 4] |= unsigned(__float2int_rn(values[i][e] / scale) & 0xff) << 8 * (e % 4);
+        *reinterpret_cast<uint2 *>(q + r * width + j) = make_uint2(word[0], word[1]);
+    }
 }
 
 extern "C" void text_int8(int m, const B *x, const B *gain, bool gate, signed char *q,
@@ -384,21 +452,4 @@ extern "C" void text_int8(int m, const B *x, const B *gain, bool gate, signed ch
     if (gate) int8_rows<true><<<m, 256, 0, s>>>(x, nullptr, q, scales);
     else int8_rows<false><<<m, 256, 0, s>>>(x, gain, q, scales);
 }
-
-extern "C" int project_int8(cublasHandle_t handle, int m, int n, int k, const signed char *x,
-                            const signed char *w, const float *xs, const float *ws, B *out,
-                            int *acc, size_t bytes, cudaStream_t s) {
-    // Bound the temporary INT32 output even for an 8K request.
-    int rows = bytes / (sizeof(int) * n);
-    if (!rows) return CUBLAS_STATUS_INVALID_VALUE;
-    int alpha = 1, beta = 0;
-    for (int r = 0; r < m; r += rows) {
-        int count = min(rows, m - r);
-        auto rc = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, count, k, &alpha,
-                               w, CUDA_R_8I, k, x + r*k, CUDA_R_8I, k, &beta,
-                               acc, CUDA_R_32I, n, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
-        if (rc != CUBLAS_STATUS_SUCCESS) return rc;
-        rescale_int8<<<dim3((n+255)/256, count), 256, 0, s>>>(n, acc, xs+r, ws, out+r*n);
-    }
-    return cudaGetLastError();
-}
+// project_int8, the INT8 projection itself, is in int8.cu.

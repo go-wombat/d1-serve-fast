@@ -88,8 +88,8 @@ impl Picture {
         })
     }
 }
-// D1_VISION_INT8 (an experiment) quantizes the tower's projections, not the patchifier or the projector: 1 for all,
-// or a comma-separated list of groups among in, qkv, out, gateup and down.
+// D1_VISION_INT8 quantizes the tower's projections, not the patchifier or the projector: 1 for all, 0 for none, or a
+// comma-separated list of groups among in, qkv, out, gateup and down. The Orin build quantizes the MLP by default.
 enum Linear {
     Bf16(Device),
     Int8(Matrix),
@@ -185,7 +185,8 @@ impl Vision {
         let proj = |name: &str, shape: &[usize]| {
             f.named(&format!("model.multi_modal_projector.{name}"), shape)
         };
-        let groups = std::env::var("D1_VISION_INT8").unwrap_or_default();
+        let default = if cfg!(d1_orin) { "gateup,down" } else { "0" };
+        let groups = std::env::var("D1_VISION_INT8").unwrap_or_else(|_| default.into());
         let int8 = |group: &str| groups == "1" || groups.split(',').any(|g| g == group);
         let mut layers = vec![];
         for i in 0..14 {

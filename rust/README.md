@@ -73,7 +73,7 @@ Each question set shares the state prefix. The checkpoint sets the number of que
 
 ### Jetson Orin Nano
 
-The same worker runs on a Jetson Orin Nano 8 GB (SM87, JetPack 6, CUDA 12.6) with INT8 language projections and a BF16 vision encoder. Build on the device with Rust 1.88 and CUTLASS 4.3.3:
+The same worker runs on a Jetson Orin Nano 8 GB (SM87, JetPack 6, CUDA 12.6) with INT8 language projections and an INT8 MLP in the vision encoder. Build on the device with Rust 1.88 and CUTLASS 4.3.3:
 
 ```sh
 export CUTLASS=/path/to/cutlass-4.3.3 D1_ARCH=sm87 PATH="/usr/local/cuda/bin:$PATH"
@@ -85,19 +85,19 @@ Box questions on the Orin against the checkpoint's own engine (stock) and the Py
 
 | Box question | Stock | Recipe | Rust |
 |---|---:|---:|---:|
-| 640×512 frame | 399 ms | 191 ms | **132 ms** |
-| 960×576 frame | 610 ms | 398 ms | **216 ms** |
-| 1280×720 frame | 888 ms | 489 ms | **358 ms** |
-| 384×384 crop | 233 ms | 117 ms | **70 ms** |
-| Memory | | | **2.7 GB** |
+| 640×512 frame | 399 ms | 191 ms | **118 ms** |
+| 960×576 frame | 610 ms | 398 ms | **195 ms** |
+| 1280×720 frame | 888 ms | 489 ms | **325 ms** |
+| 384×384 crop | 233 ms | 117 ms | **62 ms** |
+| Memory | | | **2.58 GB** |
 
 | 52 crops with true boxes | Stock | Recipe | Rust |
 |---|---:|---:|---:|
-| IoU with the true box | 0.557 | 0.560 | 0.542 |
-| Presence answers differing from stock | | 0 | 1 |
-| IoU with stock | | 0.969 | 0.970 |
+| IoU with the true box | 0.557 | 0.560 | 0.559 |
+| Presence answers differing from stock | | 0 | 0 |
+| IoU with stock | | 0.969 | 0.969 |
 
-On the 90 frames every presence answer matches stock; IoU with stock is 0.978.
+On the 90 frames one presence answer differs from stock; IoU with stock is 0.976.
 
 Changes made for the Orin:
 
@@ -107,13 +107,14 @@ Changes made for the Orin:
 - FlashAttention-2 for the language layers with d1's visibility rules and output gate ([text.cu](text.cu)): 0.52 ms per full-attention layer instead of 3.1 ms.
 - Row and elementwise kernels read and write eight BF16 values per access: a frame 168 → 154 ms, then 138 → 134 ms with the convolutions.
 - CUTLASS instead of cuBLAS for the vision tower's BF16 projections ([bf16.cu](bf16.cu)): a frame 154 → 148 ms, a crop 85 → 75 ms, 115 MB less memory.
+- The vision tower's MLP in INT8 as the language model's, the residual added in the CUTLASS epilogue: a frame 132 → 118 ms, a crop 69 → 62 ms, 100 MB less memory.
 - The loader drops the checkpoint from the file cache, which on the Jetson shares memory with the GPU.
 
 A frame is GPU-bound: three quarters of it are matrix products at about 60% of the Orin's tensor-core peak.
 
-`D1_VISION_INT8` quantizes the vision tower's projections to INT8 as well (off by default): `gateup,down` its MLP, `1` all of them.
+`D1_VISION_INT8` chooses the vision tower's INT8 projections: `0` none, `gateup,down` its MLP (the Orin's default), `1` all of them.
 
-| Box question | BF16 vision | `D1_VISION_INT8=gateup,down` | `D1_VISION_INT8=1` |
+| Box question | `D1_VISION_INT8=0` | Default | `D1_VISION_INT8=1` |
 |---|---:|---:|---:|
 | 640×512 frame | 132 ms | **118 ms** | **113 ms** |
 | 960×576 frame | 217 ms | **195 ms** | **189 ms** |

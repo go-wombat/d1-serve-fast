@@ -9,7 +9,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 memmap2 = "0.9"
 safetensors = { version = "0.6", default-features = false, features = ["std"] }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1", features = ["preserve_order"], optional = true }
+tiny_http = { version = "0.12", optional = true }
 tokenizers = { version = "0.22.2", default-features = false, features = ["onig"], optional = true }
 
 [[bin]]
@@ -20,4 +21,4 @@ required-features = ["native"]
 [features]
 cuda = []
 sm120 = ["cuda"]
-native = ["sm120", "dep:serde_json", "dep:tokenizers"]
+native = ["sm120", "dep:serde_json", "dep:tokenizers", "dep:tiny_http"]

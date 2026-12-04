@@ -1,0 +1,9 @@
+services:
+  d1:
+    volumes:
+      - ${D1_NATIVE_BINARY:-./native/target/release/d1-text}:/usr/local/bin/d1-text:ro
+    environment:
+      LD_LIBRARY_PATH: /opt/runtime/nvidia/cu13/lib
+    command: ["/usr/local/bin/d1-text", "/models/checkpoint", "--listen", "0.0.0.0:18080"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/d1-text", "--health", "127.0.0.1:18080"]

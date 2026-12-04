@@ -1,100 +1,178 @@
-//! JSON lines for one d1-2B yes/no question per text.
-use d1_rows::native::Engine;
+//! Desktop d1 text worker. One GPU stream serves JSON lines or HTTP.
+mod prompt;
+use d1_rows::native::{Engine, MAX, MAX_LOGITS};
+use prompt::{Prompt, Request};
 use serde_json::{json, Value};
 use std::{
-    fs,
-    io::{self, BufRead},
+    io::{self, BufRead, Read, Write},
+    net::TcpStream,
     path::PathBuf,
+    time::{Duration, Instant},
 };
-use tokenizers::Tokenizer;
+use tiny_http::{Header, Method, Response, Server};
 
-fn plain(text: &str, specials: &[String]) -> String {
-    let mut out = text.to_owned();
-    for name in specials {
-        if out.contains(name) {
-            let mut escaped = name.clone();
-            escaped.insert(name.chars().next().unwrap().len_utf8(), '\u{200b}');
-            out = out.replace(name, &escaped);
+fn infer(engine: &mut Engine, prompt: &Prompt, requests: &[Request]) -> Vec<(Value, usize)> {
+    let seqs: Vec<_> = requests
+        .iter()
+        .enumerate()
+        .flat_map(|(i, r)| r.sequences.iter().map(move |s| (i, s)))
+        .collect();
+    let mut scores = vec![vec![]; requests.len()];
+    let mut sizes = vec![1; requests.len()];
+    let mut start = 0;
+    while start < seqs.len() {
+        let (mut tokens, mut reads) = (0, 0);
+        let mut packed = vec![];
+        for &(_, s) in &seqs[start..] {
+            if tokens + s.tokens.len() > MAX
+                || reads + s.reads.len() > MAX_LOGITS
+                || packed.len() == 4
+            {
+                break;
+            }
+            tokens += s.tokens.len();
+            reads += s.reads.len();
+            packed.push(s);
+        }
+        let logits = engine.logits(&packed);
+        let mut offset = 0;
+        let group = &seqs[start..start + packed.len()];
+        let clients = group
+            .iter()
+            .map(|(i, _)| i)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        for &(i, s) in group {
+            let end = offset + s.reads.len();
+            scores[i].extend_from_slice(&logits[offset..end]);
+            sizes[i] = sizes[i].max(clients);
+            offset = end;
+        }
+        start += packed.len();
+    }
+    requests
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (prompt.answer(r, &scores[i]), sizes[i]))
+        .collect()
+}
+
+fn reply(req: tiny_http::Request, status: u16, value: Value, batch: Option<usize>) {
+    let mut res = Response::from_string(value.to_string())
+        .with_status_code(status)
+        .with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
+        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    if let Some(n) = batch {
+        res.add_header(Header::from_bytes("X-D1-Batch-Size", n.to_string()).unwrap());
+    }
+    let _ = req.respond(res);
+}
+
+fn serve(
+    addr: &str,
+    engine: &mut Engine,
+    prompt: &Prompt,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let server = Server::http(addr)?;
+    eprintln!("Ready: native d1 on {addr}");
+    let mut recent = 0u32;
+    loop {
+        let mut clients = vec![];
+        let mut requests = vec![];
+        let mut next = Some(server.recv()?);
+        let deadline = Instant::now()
+            + if recent != 0 {
+                Duration::from_millis(1)
+            } else {
+                Duration::ZERO
+            };
+        while let Some(mut req) = next {
+            if req.method() == &Method::Get && req.url() == "/health" {
+                reply(
+                    req,
+                    200,
+                    json!({"status":"ok","model":"d1","precision":"FP8","engine":"rust","max_tokens":MAX,"max_batch":4,"question_types":["noul","choice","score","text"]}),
+                    None,
+                );
+            } else if req.method() != &Method::Post
+                || !matches!(req.url(), "/v1/systemone" | "/decisions/v1/systemone")
+            {
+                reply(req, 404, json!({"error":"Not found"}), None);
+            } else {
+                let mut body = String::new();
+                let parsed = match req.as_reader().take(43_000_001).read_to_string(&mut body) {
+                    Ok(n) if n <= 43_000_000 => prompt.prepare(&body),
+                    _ => Err("Invalid request body".into()),
+                };
+                match parsed {
+                    Ok(r) => {
+                        clients.push(req);
+                        requests.push(r);
+                    }
+                    Err(e) => reply(req, 400, json!({"error":e}), None),
+                }
+            }
+            if clients.len() == 4 {
+                break;
+            }
+            next = if !clients.is_empty() && Instant::now() < deadline {
+                server.recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+            } else {
+                server.try_recv()?
+            };
+        }
+        if clients.is_empty() {
+            continue;
+        }
+        recent = (recent << 1) | u32::from(clients.len() > 1);
+        let start = Instant::now();
+        let results = infer(engine, prompt, &requests);
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        for (req, (mut value, n)) in clients.into_iter().zip(results) {
+            value["runtime_ms"] = json!(ms);
+            value["precision"] = json!("FP8");
+            value["quantization_recipe"] = json!("d1-rust-fp8-e4m3fn-row");
+            reply(req, 200, value, Some(n));
         }
     }
-    out
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let dir = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .ok_or("Usage: d1-text CHECKPOINT")?,
-    );
-    let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
-    let mut specials: Vec<_> = tokenizer
-        .get_added_tokens_decoder()
-        .into_values()
-        .filter(|v| v.special && v.content.chars().count() > 1 && !v.content.contains('\u{200b}'))
-        .map(|v| v.content)
-        .collect();
-    specials.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    let calibration: Value = serde_json::from_slice(&fs::read(dir.join("calibration.json"))?)?;
-    let temperature = calibration["temperatures"]["noul"]
-        .as_f64()
-        .or_else(|| calibration["default"].as_f64())
-        .ok_or("Missing calibration temperature")?;
-    let mut forms = [0; 6];
-    for (dst, words) in forms
-        .chunks_mut(3)
-        .zip([["yes", "Yes", "YES"], ["no", "No", "NO"]])
-    {
-        let mut n = 0;
-        for word in words {
-            if let &[id] = tokenizer.encode(word, false)?.get_ids() {
-                dst[n] = id;
-                n += 1;
-            }
+    let mut args = std::env::args().skip(1);
+    let path = args
+        .next()
+        .ok_or("Usage: d1-text CHECKPOINT [--listen ADDRESS]")?;
+    if path == "--health" {
+        let mut stream = TcpStream::connect(args.next().ok_or("Expected address")?)?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut status = String::new();
+        io::BufReader::new(stream).read_line(&mut status)?;
+        if status.split_whitespace().nth(1) != Some("200") {
+            return Err("Unhealthy worker".into());
         }
-        if n == 0 {
-            return Err("Missing single-token answer".into());
-        }
-        // Repeating a spelling leaves the group's maximum unchanged.
-        let first = dst[0];
-        dst[n..].fill(first);
+        return Ok(());
     }
+    let dir = PathBuf::from(path);
+    let prompt = Prompt::load(&dir)?;
     let mut engine = Engine::load(&dir);
-    let mut answer = |line: &str| -> Result<Value, String> {
-        let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
-        let state = v["state"].as_str().ok_or("Expected string state")?;
-        let qs = v["questions"]
-            .as_object()
-            .filter(|q| q.len() == 1)
-            .ok_or("Expected one question")?;
-        let (name, q) = qs.iter().next().unwrap();
-        if v.as_object().unwrap().len() != 2
-            || q["type"] != "noul"
-            || q.as_object().unwrap().len() != 2
-        {
-            return Err(
-                "Only text state and one noul question with instructions are supported".into(),
-            );
+    if let Some(flag) = args.next() {
+        if flag != "--listen" {
+            return Err("Expected --listen ADDRESS".into());
         }
-        let question = q["instructions"]
-            .as_str()
-            .ok_or("Expected string instructions")?;
-        let state = plain(state, &specials);
-        let question = plain(question, &specials);
-        let prompt = format!(
-            "<|startoftext|><|im_start|>user\n{state}\n\n\nQUESTION:\n{question}\n\n\
-             Reply with yes or no only.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        return serve(
+            &args.next().ok_or("Expected address")?,
+            &mut engine,
+            &prompt,
         );
-        let tokens = tokenizer.encode(prompt, false).map_err(|e| e.to_string())?;
-        let p = engine.score(tokens.get_ids(), &forms, temperature)?;
-        Ok(
-            json!({"answers":{(name):{"type":"noul","noul":p}},"usage":{"input_tokens":tokens.len(),"output_tokens":0}}),
-        )
-    };
+    }
     for line in io::stdin().lock().lines() {
-        println!(
-            "{}",
-            answer(&line?).unwrap_or_else(|error| json!({"error":error}))
-        );
+        let value = match prompt.prepare(&line?) {
+            Ok(r) => infer(&mut engine, &prompt, &[r]).remove(0).0,
+            Err(e) => json!({"error":e}),
+        };
+        println!("{value}");
     }
     Ok(())
 }

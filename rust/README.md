@@ -2,7 +2,7 @@
 
 ## Standalone text inference on SM120
 
-`d1-text` runs one yes/no question per input line without Python, PyTorch or a running model server. It reads LiquidAI/d1-2B weights, tokenizer, configuration and calibration from the checkpoint directory. Keep that directory immutable while loading. The binary needs the NVIDIA driver, CUDA 13 runtime and system libraries.
+`d1-text` serves text over HTTP or JSON lines. The process uses Rust and CUDA throughout, including the health check. It requires neither Python nor PyTorch. It reads LiquidAI/d1-2B weights, tokenizer, configuration and calibration from the checkpoint directory. Keep that directory immutable while loading. The binary needs the NVIDIA driver, CUDA 13 runtime and system libraries.
 
 Build with Rust 1.88, CUDA 13 nvcc on PATH and [CUTLASS 4.3.3](https://github.com/NVIDIA/cutlass/tree/v4.3.3). Run from the repository root.
 
@@ -15,11 +15,46 @@ printf '%s\n' '{"state":"Please send the invoice tomorrow.","questions":{"q":{"t
   rust/target/release/d1-text /models/checkpoint
 ```
 
-Keep stdin open to reuse the model. Supply a string state and one named `noul` question with string instructions. The limit is 511 tokens including the prompt. Unsupported requests return a JSON error. There is no HTTP listener, batching, media, custom criteria or other question type in this binary. The existing HTTP worker is unchanged.
+Keep stdin open for repeated JSON lines, or start the HTTP server.
 
-Rust prepares the prompt, tokenizes, loads weights, captures one CUDA graph per length bucket and scores the answer. The graphs share one workspace and run serially. The CUDA code implements the seven-tap convolution, residual norms, partial and full RoPE, bidirectional and sliding attention, SwiGLU and the tied answer projection. Attention uses [WMMA](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html) on 16 queries at a time. Only valid keys participate in softmax.
+```sh
+rust/target/release/d1-text /models/checkpoint --listen 127.0.0.1:18080
+```
 
-### Single-request results on RTX PRO 2000
+POST the same JSON to `/v1/systemone` or `/decisions/v1/systemone`. GET `/health` reports engine limits. HTTP supports keep-alive. The server packs up to four sequences, isolates attention and convolution across requests, and waits up to 1 ms after recent batches. The response header `X-D1-Batch-Size` reports the largest number of clients sharing a pass for this request.
+
+| Question | Native support |
+|---|---|
+| `noul` | Yes/no probability with optional criteria |
+| `choice` | Named options, including multiple selections |
+| `score` | Two to ten ordered levels |
+| `text` | One source substring, Unicode character offsets and presence probability, or null |
+
+Mix questions in one request. Classification accepts string or JSON state. Extraction needs a string and searches spans up to 512 tokens. Dates and amounts can be copied verbatim. Typed normalization, ranges, JSON paths and media still need the original worker.
+
+Each question set shares the state prefix. The checkpoint sets the number of questions per set. Each set must fit 8,192 tokens including prompt formatting and 262,144 output logits. Tiled attention streams keys. The GPU workspace grows on demand and stays allocated for reuse.
+
+### Existing Docker service
+
+[compose.native.yaml](compose.native.yaml) replaces the command and health check of the desktop `d1` service. It expects the existing CUDA 13 image, checkpoint mount and private network. It adds no published ports. Use only with a private base service. The existing image still contains Python packages.
+
+```sh
+export D1_NATIVE_BINARY=/absolute/path/to/d1-text
+docker compose -f compose.yaml -f /path/to/rust/compose.native.yaml up -d --no-build --no-deps d1
+```
+
+### HTTP results on RTX PRO 2000
+
+The classification build took **7.270 ms** median over 108 warm loopback HTTP requests with keep-alive. All 116 binary decisions matched the Python reference at 0.5. The largest absolute probability difference was 0.02625. Five additional requests matched decisions and token counts, including mixed questions and multiple selections. Two batches of four preserved the decisions.
+
+After adding extraction, a synthetic invoice matched the Python worker on four values, all offsets, a missing email and payment status. Probabilities differed slightly. Six distinct invoice IDs stayed separate in batches of four and two. A single 8,192-token request took 1.38 s inside inference, including first use of that size. The worker rejected 8,193 tokens and answered the invoice again.
+
+| Native HTTP process | Host PSS | GPU memory |
+|---|---:|---:|
+| After 238-token invoice | 251 MiB | 2,246 MiB |
+| After growing to 8,192 tokens | 251 MiB | 2,586 MiB |
+
+### Earlier single-question CLI baseline (511-token limit, commit 19333f9)
 
 The same 116 synthetic texts used eight buckets from 48 to 160 tokens. Latency excludes the first request per bucket. Native timing includes the JSON pipe round trip. The previous Python measurement timed the in-process model call. Memory covers the inference process after warm-up. The peak is Linux VmHWM during the run, including checkpoint loading.
 

@@ -1,0 +1,500 @@
+use d1_rows::native::{Sequence, MAX, MAX_LOGITS};
+use serde_json::{json, Map, Value};
+use std::{fs, path::Path};
+use tokenizers::Tokenizer;
+
+type Result<T> = std::result::Result<T, String>;
+pub struct Prompt {
+    tokenizer: Tokenizer,
+    specials: Vec<String>,
+    calibration: Value,
+    yes_no: Vec<Vec<u32>>,
+    set_size: usize,
+}
+pub struct Request {
+    pub sequences: Vec<Sequence>,
+    questions: Vec<(String, Question)>,
+    state: String,
+    positions: Vec<(u32, usize, usize)>,
+}
+struct Question {
+    kind: String,
+    labels: Vec<String>,
+    groups: Vec<Vec<u32>>,
+    temperature: f64,
+}
+
+impl Prompt {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let tokenizer =
+            Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
+        let mut specials: Vec<_> = tokenizer
+            .get_added_tokens_decoder()
+            .into_values()
+            .filter(|v| {
+                v.special && v.content.chars().count() > 1 && !v.content.contains('\u{200b}')
+            })
+            .map(|v| v.content)
+            .collect();
+        specials.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        let read = |file: &str| -> Result<Value> {
+            serde_json::from_slice(&fs::read(dir.join(file)).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())
+        };
+        let set_size = read("config.json")?["d1_set_size"].as_u64().unwrap_or(4) as usize;
+        let mut p = Self {
+            tokenizer,
+            specials,
+            calibration: read("calibration.json")?,
+            yes_no: vec![],
+            set_size: set_size.max(1),
+        };
+        for words in [["yes", "Yes", "YES"], ["no", "No", "NO"]] {
+            let ids: Vec<_> = words.iter().filter_map(|s| p.single(s)).collect();
+            if ids.is_empty() {
+                return Err("Missing yes/no tokens".into());
+            }
+            p.yes_no.push(ids);
+        }
+        Ok(p)
+    }
+    fn plain(&self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for name in &self.specials {
+            if out.contains(name) {
+                let mut escaped = name.clone();
+                escaped.insert(name.chars().next().unwrap().len_utf8(), '\u{200b}');
+                out = out.replace(name, &escaped);
+            }
+        }
+        out
+    }
+    fn single(&self, s: &str) -> Option<u32> {
+        match self.tokenizer.encode(s, false).ok()?.get_ids() {
+            [id] => Some(*id),
+            _ => None,
+        }
+    }
+    fn question(&self, q: &Value) -> Result<(Question, String)> {
+        let instruction = q["instructions"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("Expected text instructions")?;
+        let c = &q["criteria"];
+        let multiple = q["multiple"].as_bool().unwrap_or(false);
+        let mut kind = q["type"].as_str().unwrap_or("choice").to_owned();
+        let mut labels = vec![];
+        let mut groups = vec![];
+        let mut body = instruction.to_owned();
+        let bucket = match kind.as_str() {
+            "noul" if !multiple => {
+                if !c.is_null() && !c.is_object() {
+                    return Err("Expected yes/no criteria".into());
+                }
+                if c.as_object().is_some_and(|m| !m.is_empty()) {
+                    body += &format!(
+                        "\nYes: {}\nNo: {}",
+                        c["true"].as_str().unwrap_or("None"),
+                        c["false"].as_str().unwrap_or("None")
+                    );
+                }
+                body += "\n\nReply with yes or no only.";
+                groups = self.yes_no.clone();
+                "noul".into()
+            }
+            "score" if !multiple => {
+                let levels = c
+                    .as_array()
+                    .filter(|v| (2..=10).contains(&v.len()))
+                    .ok_or("Score needs 2 to 10 levels")?;
+                body.push('\n');
+                for (i, v) in levels.iter().enumerate() {
+                    let label = v.as_str().ok_or("Expected score label")?;
+                    labels.push(label.into());
+                    body += &format!("\n{i} {label}");
+                    groups.push(vec![self
+                        .single(&i.to_string())
+                        .ok_or("Missing digit token")?]);
+                }
+                body += &format!("\n\nReply with a single digit 0-{} only.", levels.len() - 1);
+                format!("score:{}", levels.len())
+            }
+            "choice" => {
+                let options = c
+                    .as_object()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("Expected named choices")?;
+                labels = options.keys().cloned().collect();
+                let letters = labels.iter().all(|s| {
+                    s.trim().chars().count() == 1 && s.trim().chars().all(char::is_alphabetic)
+                });
+                body += "\n\nOptions:";
+                let mut used = std::collections::HashSet::new();
+                let mut fallback = (b'A'..=b'Z')
+                    .map(|x| (x as char).to_string())
+                    .chain((0..100).map(|i| format!("{i:02}")))
+                    .chain((b'a'..=b'z').map(|x| (x as char).to_string()))
+                    .chain((0..200).map(|i| format!("#{i}")))
+                    .chain((26..702).map(code));
+                for (i, (name, desc)) in options.iter().enumerate() {
+                    if !desc.is_null() && !desc.is_string() {
+                        return Err("Expected a string or null choice description".into());
+                    }
+                    let desc = desc.as_str().filter(|s| !s.is_empty());
+                    if multiple {
+                        body += &format!("\n{}: {}", json!(name), desc.unwrap_or(name));
+                    } else {
+                        let preferred = if letters {
+                            name.trim().to_owned()
+                        } else {
+                            code(i)
+                        };
+                        let (alias, id) = std::iter::once(preferred)
+                            .chain(&mut fallback)
+                            .find_map(|s| {
+                                let id = self.single(&s)?;
+                                used.insert(id).then_some((s, id))
+                            })
+                            .ok_or("Too many choices")?;
+                        body += &format!(
+                            "\n{alias} {}",
+                            desc.map(str::to_owned)
+                                .unwrap_or_else(|| name.replace('_', " "))
+                        );
+                        let mut ids = vec![id];
+                        if let Some(extra) = self.single(&format!(" {alias}")) {
+                            if extra != id {
+                                ids.push(extra)
+                            }
+                        }
+                        groups.push(ids);
+                    }
+                }
+                if multiple {
+                    kind = "multiple".into();
+                    body += "\n\nReply with yes or no for each option.";
+                    groups = self.yes_no.clone();
+                } else {
+                    body += "\n\nReply with the option code only.";
+                }
+                match labels.len() {
+                    1..=3 => "choice:small",
+                    4..=8 => "choice:mid",
+                    9..=26 => "choice:large",
+                    _ => "choice:inventory",
+                }
+                .into()
+            }
+            "text" if !multiple => {
+                body += "\n\nRead the text from the state, or nothing if it is absent.";
+                "text".into()
+            }
+            _ => return Err("Native text supports noul, choice, score and text".into()),
+        };
+        let temperature = if multiple {
+            1.0
+        } else {
+            self.calibration["temperatures"][&bucket]
+                .as_f64()
+                .or_else(|| self.calibration["default"].as_f64())
+                .unwrap_or(1.)
+        };
+        Ok((
+            Question {
+                kind,
+                labels,
+                groups,
+                temperature,
+            },
+            format!(
+                "{}<|im_end|>\n<|im_start|>assistant\n<think></think>",
+                self.plain(&body)
+            ),
+        ))
+    }
+
+    pub fn prepare(&self, line: &str) -> Result<Request> {
+        let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        if ["images", "audio"]
+            .iter()
+            .any(|k| !v[k].is_null() && !v[k].as_array().is_some_and(Vec::is_empty))
+        {
+            return Err("Media requires the multimodal engine".into());
+        }
+        let qs = v["questions"]
+            .as_object()
+            .filter(|v| !v.is_empty())
+            .ok_or("Expected named questions")?;
+        let header = if v["state"].is_null() {
+            ""
+        } else {
+            "QUESTION:\n"
+        };
+        let mut prefix = "<|startoftext|><|im_start|>user\n".to_owned();
+        let state_start = prefix.len();
+        let mut positions = vec![(0, 0, 0)];
+        let extract = qs.values().any(|q| q["type"] == "text");
+        if extract && !v["state"].is_string() {
+            return Err("Text extraction requires a string state".into());
+        }
+        let state = v["state"].as_str().unwrap_or_default();
+        if !header.is_empty() {
+            let state = &v["state"];
+            let text = state
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| serde_json::to_string_pretty(state).unwrap());
+            prefix += &format!("{}\n\n\n{header}", self.plain(&text));
+        }
+        let mut sequences = vec![];
+        let mut questions = vec![];
+        for (i, (name, q)) in qs.iter().enumerate() {
+            let (question, mut suffix) = self.question(q)?;
+            let first = i % self.set_size == 0;
+            if first {
+                sequences.push(Sequence::default())
+            }
+            let seq = sequences.last_mut().unwrap();
+            let mut markers = vec![];
+            let head = if first { prefix.as_str() } else { header };
+            if question.kind == "text" {
+                suffix += "start:";
+                markers.push(head.len() + suffix.len() - 1);
+                suffix += "\nend:";
+                markers.push(head.len() + suffix.len() - 1);
+            }
+            if question.kind == "multiple" {
+                for (j, label) in question.labels.iter().enumerate() {
+                    if j > 0 {
+                        suffix.push('\n')
+                    }
+                    suffix += &self.plain(&json!(label).to_string());
+                    suffix.push(':');
+                    markers.push(head.len() + suffix.len() - 1);
+                }
+            }
+            let encode = |s: &str| self.tokenizer.encode(s, false).map_err(|e| e.to_string());
+            let enc = encode(&format!("{head}{suffix}"))?;
+            let shared = if first {
+                enc.len()
+                    .checked_sub(encode(&suffix)?.len())
+                    .ok_or("Invalid state boundary")?
+            } else {
+                0
+            };
+            let base = seq.tokens.len();
+            for (j, &id) in enc.get_ids().iter().enumerate() {
+                seq.tokens.push([
+                    id,
+                    if j < shared {
+                        0
+                    } else {
+                        (i % self.set_size + 1) as u32
+                    },
+                ]);
+            }
+            let offsets = enc.get_offsets();
+            if i == 0 && extract {
+                // Tokenizer offsets are bytes in the escaped prompt. Map inserted
+                // zero-width separators back to the caller's original text.
+                let escaped = self.plain(state);
+                let mut original = 0;
+                let mut boundaries = vec![0; escaped.len() + 1];
+                for (at, ch) in escaped.char_indices() {
+                    boundaries[at] = original;
+                    if state[original..].starts_with(ch) {
+                        original += ch.len_utf8();
+                    }
+                }
+                boundaries[escaped.len()] = original;
+                for (j, &(a, b)) in offsets.iter().enumerate() {
+                    let lo = a.saturating_sub(state_start).min(escaped.len());
+                    let hi = b.saturating_sub(state_start).min(escaped.len());
+                    if lo < hi {
+                        let (a, b) = (boundaries[lo], boundaries[hi]);
+                        if a < b && !state[a..b].trim().is_empty() {
+                            positions.push((j as u32, a, b));
+                        }
+                    }
+                }
+            }
+            let mut slots = vec![];
+            for marker in markers {
+                slots.push(
+                    offsets
+                        .iter()
+                        .position(|&(a, b)| a <= marker && marker < b)
+                        .ok_or("Missing choice marker")?,
+                );
+            }
+            if slots.is_empty() {
+                slots.push(enc.len() - 1)
+            }
+            for slot in slots {
+                if question.kind == "text" {
+                    seq.reads.extend(
+                        positions
+                            .iter()
+                            .map(|&(row, _, _)| [(base + slot) as u32, !row]),
+                    );
+                }
+                for &id in question.groups.iter().flatten() {
+                    seq.reads.push([(base + slot) as u32, id]);
+                }
+            }
+            if seq.tokens.len() > MAX || seq.reads.len() > MAX_LOGITS {
+                return Err(format!(
+                    "Question set exceeds {MAX} tokens or {MAX_LOGITS} answer logits"
+                ));
+            }
+            questions.push((name.clone(), question));
+        }
+        Ok(Request {
+            sequences,
+            questions,
+            state: state.to_owned(),
+            positions,
+        })
+    }
+
+    pub fn answer(&self, req: &Request, scores: &[f32]) -> Value {
+        let mut answers = Map::new();
+        let mut scores = scores.iter();
+        for (name, q) in &req.questions {
+            if q.kind == "text" {
+                let n = req.positions.len();
+                let (a, b) = scores.as_slice()[..2 * n].split_at(n);
+                answers.insert(name.clone(), self.extract(req, a, b));
+                scores = scores.as_slice()[2 * n..].iter();
+                continue;
+            }
+            let mut distribution = || {
+                let mut p: Vec<f64> = q
+                    .groups
+                    .iter()
+                    .map(|g| {
+                        g.iter()
+                            .map(|_| *scores.next().unwrap() as f64)
+                            .fold(f64::NEG_INFINITY, f64::max)
+                            / q.temperature
+                    })
+                    .collect();
+                let peak = p.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                for x in &mut p {
+                    *x = (*x - peak).exp();
+                }
+                let sum: f64 = p.iter().sum();
+                for x in &mut p {
+                    *x /= sum;
+                }
+                p
+            };
+            let value = if q.kind == "multiple" {
+                let mut choices = vec![];
+                let mut probs = Map::new();
+                for label in &q.labels {
+                    let p = self.calibrate("multiple", distribution()[0]);
+                    if p >= 0.5 {
+                        choices.push(label)
+                    }
+                    probs.insert(label.clone(), json!(p));
+                }
+                json!({"type":"choice","choices":choices,"probabilities":probs})
+            } else {
+                let p = distribution();
+                let best = (1..p.len()).fold(0, |a, b| if p[b] > p[a] { b } else { a });
+                match q.kind.as_str() {
+                    "noul" => json!({"type":"noul","noul":p[0]}),
+                    "choice" => {
+                        let probs: Map<_, _> = q
+                            .labels
+                            .iter()
+                            .cloned()
+                            .zip(p.iter().map(|v| json!(v)))
+                            .collect();
+                        json!({"type":"choice","choice":q.labels[best],"confidence":p[best],"probabilities":probs})
+                    }
+                    _ => {
+                        let mut mass = 0.;
+                        let level = p
+                            .iter()
+                            .position(|x| {
+                                mass += x;
+                                mass >= 0.5
+                            })
+                            .unwrap_or(p.len() - 1);
+                        let probs: Map<_, _> = p
+                            .iter()
+                            .enumerate()
+                            .map(|(i, x)| (i.to_string(), json!(x)))
+                            .collect();
+                        let legend: Map<_, _> = q
+                            .labels
+                            .iter()
+                            .enumerate()
+                            .map(|(i, x)| (i.to_string(), json!(x)))
+                            .collect();
+                        json!({"type":"score","score":level as f64,"confidence":p[best],"probabilities":probs,"legend":legend})
+                    }
+                }
+            };
+            answers.insert(name.clone(), value);
+        }
+        let count: usize = req.sequences.iter().map(|s| s.tokens.len()).sum();
+        json!({"answers":answers,"usage":{"input_tokens":count,"output_tokens":0}})
+    }
+    fn extract(&self, req: &Request, start: &[f32], end: &[f32]) -> Value {
+        let peak = start.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mass: f64 = start.iter().map(|&v| f64::from(v - peak).exp()).sum();
+        let raw = 1. - f64::from(start[0] - peak).exp() / mass;
+        let found = self.calibrate("found:text", raw);
+        if raw < 0.5 || found < 0.5 || start.len() == 1 {
+            return json!({"type":"text","text":null,"span":null,"found":found});
+        }
+        let mut best = (f32::NEG_INFINITY, 0, 0);
+        for i in 1..start.len() {
+            for j in i..start.len() {
+                if req.positions[j].0 - req.positions[i].0 >= 512 {
+                    break;
+                }
+                let score = start[i] + end[j];
+                if score > best.0 {
+                    best = (score, req.positions[i].1, req.positions[j].2)
+                }
+            }
+        }
+        let raw = &req.state[best.1..best.2];
+        let text = raw.trim();
+        let begin = req.state[..best.1].chars().count()
+            + raw.chars().take_while(|c| c.is_whitespace()).count();
+        json!({"type":"text","text":text,"span":[begin,begin+text.chars().count()],"found":found})
+    }
+    fn calibrate(&self, name: &str, p: f64) -> f64 {
+        let Some(knots) = self.calibration["tables"][name].as_array() else {
+            return p;
+        };
+        let mut prev = None;
+        for knot in knots {
+            let (x, y) = (knot[0].as_f64().unwrap(), knot[1].as_f64().unwrap());
+            if p <= x {
+                return prev.map_or(y, |(a, b): (f64, f64)| b + (p - a) * (y - b) / (x - a));
+            }
+            prev = Some((x, y));
+        }
+        prev.map_or(p, |(_, y)| y)
+    }
+}
+fn code(i: usize) -> String {
+    if i < 26 {
+        return ((b'A' + i as u8) as char).to_string();
+    }
+    let j = i - 26;
+    if j >= 676 {
+        return String::new();
+    }
+    format!(
+        "{}{}",
+        (b'A' + (j / 26) as u8) as char,
+        (b'A' + (j % 26) as u8) as char
+    )
+}

@@ -1,4 +1,4 @@
-//! Single-request d1-2B text inference. One stream owns the shared workspace.
+//! Packed d1-2B text inference. One stream owns the shared workspace.
 use crate::{gpu, projections};
 use gpu::{cudaMalloc, cudaMemcpyAsync, cudaStreamSynchronize};
 use serde_json::Value;
@@ -10,8 +10,8 @@ use std::{
     ptr::null_mut,
 };
 type P = *mut c_void;
-const MAX: usize = 512;
-const FORMS: usize = 6;
+pub const MAX: usize = 8192;
+pub const MAX_LOGITS: usize = 262144;
 extern "C" {
     fn cudaStreamCreateWithFlags(s: *mut P, flags: u32) -> i32;
     fn cudaStreamDestroy(s: P) -> i32;
@@ -23,7 +23,7 @@ extern "C" {
     fn cudaGraphExecDestroy(g: P) -> i32;
     fn text_embed(m: i32, ids: P, table: P, h: P, s: P);
     fn text_residual(m: i32, h: P, x: P, gain: P, s: P);
-    fn text_conv(m: i32, x: P, w: P, out: P, s: P);
+    fn text_conv(m: i32, x: P, w: P, ids: P, out: P, s: P);
     fn text_attention(m: i32, x: P, qg: P, kg: P, ids: P, sliding: i32, out: P, s: P);
     fn text_swiglu(m: i32, x: P, q: P, scales: P, s: P);
     fn text_readout(n: i32, h: P, g: P, table: P, ids: P, out: P, s: P);
@@ -150,6 +150,7 @@ pub struct Engine {
     norm: Device,
     layers: Vec<Block>,
     ids: Device,
+    capacity: usize,
     h: Device,
     wide: Device,
     tmp: Device,
@@ -204,14 +205,15 @@ impl Engine {
             layers,
             table: f.tensor("embed_tokens", &[128000, 2048]),
             norm: f.tensor("embedding_norm", &[2048]),
-            ids: Device::new(4 * (1 + MAX + FORMS)),
-            h: Device::new(MAX * 2048 * 2),
-            wide: Device::new(MAX * 15360 * 2),
-            tmp: Device::new(MAX * 2048 * 2),
-            q: Device::new(MAX * 7680),
-            scale: Device::new(MAX * 4),
+            ids: Device::new(4 * (1 + 4 * MAX + 2 * MAX_LOGITS)),
+            capacity: 512,
+            h: Device::new(512 * 2048 * 2),
+            wide: Device::new(512 * 15360 * 2),
+            tmp: Device::new(512 * 2048 * 2),
+            q: Device::new(512 * 7680),
+            scale: Device::new(512 * 4),
             scratch: Device::new(1 << 20),
-            logits: Device::new(FORMS * 4),
+            logits: Device::new(MAX_LOGITS * 4),
         }
     }
     unsafe fn forward(&self, m: i32) {
@@ -239,7 +241,7 @@ impl Engine {
             convert(h, l.norms[0].0);
             mm(&l.input, wide);
             match &l.mix {
-                Mixer::Conv(w) => text_conv(m, wide, w.0, tmp, s),
+                Mixer::Conv(w) => text_conv(m, wide, w.0, self.ids.0, tmp, s),
                 Mixer::Attention { q, k, sliding } => {
                     text_attention(m, wide, q.0, k.0, self.ids.0, *sliding as i32, tmp, s)
                 }
@@ -254,7 +256,7 @@ impl Engine {
             text_residual(m, h, tmp, l.norms[3].0, s);
         }
         text_readout(
-            FORMS as i32,
+            m,
             h,
             self.norm.0,
             self.table.0,
@@ -278,27 +280,70 @@ impl Engine {
         check(cudaGraphDestroy(graph));
         exec
     }
-    pub fn score(
-        &mut self,
-        ids: &[u32],
-        forms: &[u32; FORMS],
-        temperature: f64,
-    ) -> Result<f64, String> {
-        if ids.is_empty() || ids.len() >= MAX || ids.iter().chain(forms).any(|&x| x >= 128000) {
-            return Err("Expected 1..511 d1 tokens".into());
+    fn reserve(&mut self, m: usize) {
+        if m <= self.capacity {
+            return;
         }
-        let m = (((ids.len() / 16 + 1) * 16).max(48)) as i32;
-        let mut input = [0u32; 1 + MAX + FORMS];
-        input[0] = ids.len() as u32;
-        input[1..1 + ids.len()].copy_from_slice(ids);
-        input[1 + MAX..].copy_from_slice(forms);
-        let mut logits = [0f32; FORMS];
-        let mut probs = [0f64; 2];
+        // Captured graphs retain device addresses. Retire them before growing.
+        for (_, g) in self.graphs.drain() {
+            unsafe {
+                check(cudaGraphExecDestroy(g));
+            }
+        }
+        let n = m.next_power_of_two();
+        self.h = Device::new(n * 2048 * 2);
+        self.tmp = Device::new(n * 2048 * 2);
+        self.wide = Device::new(n * 15360 * 2);
+        self.q = Device::new(n * 7680);
+        self.scale = Device::new(n * 4);
+        self.capacity = n;
+    }
+    pub fn logits(&mut self, seqs: &[&Sequence]) -> Vec<f32> {
+        let len: usize = seqs.iter().map(|s| s.tokens.len()).sum();
+        let count: usize = seqs.iter().map(|s| s.reads.len()).sum();
+        assert!((1..=MAX).contains(&len) && (1..=MAX_LOGITS).contains(&count));
+        let m = if len < 512 {
+            ((len / 16 + 1) * 16).max(48)
+        } else {
+            len.div_ceil(256) * 256
+        };
+        self.reserve(m);
+        let mut input = Vec::with_capacity(1 + 4 * m + 2 * count);
+        input.push(count as u32);
+        let mut start = 0;
+        for seq in seqs {
+            let end = start + seq.tokens.len() as u32;
+            for &[id, group] in &seq.tokens {
+                assert!(id < 128000);
+                input.extend([id, start, end, group]);
+            }
+            start = end;
+        }
+        for _ in len..m {
+            input.extend([0, len as u32, m as u32, 0]);
+        }
+        start = 0;
+        for seq in seqs {
+            for &[row, id] in &seq.reads {
+                assert!((row as usize) < seq.tokens.len());
+                let target = if id < 128000 {
+                    id
+                } else {
+                    let local = !id;
+                    assert!((local as usize) < seq.tokens.len());
+                    !(start + local)
+                };
+                input.extend([start + row, target]);
+            }
+            start += seq.tokens.len() as u32;
+        }
+        let mut logits = vec![0f32; count];
+        let m = m as i32;
         unsafe {
             check(cudaMemcpyAsync(
                 self.ids.0,
-                input.as_mut_ptr().cast(),
-                std::mem::size_of_val(&input),
+                input.as_ptr().cast(),
+                4 * input.len(),
                 1,
                 self.stream,
             ));
@@ -310,23 +355,20 @@ impl Engine {
             check(cudaMemcpyAsync(
                 logits.as_mut_ptr().cast(),
                 self.logits.0,
-                4 * FORMS,
+                4 * count,
                 2,
                 self.stream,
             ));
             check(cudaStreamSynchronize(self.stream));
-            if !crate::probabilities(
-                logits.as_ptr(),
-                FORMS,
-                [0i64, 1, 2, 3, 4, 5].as_ptr(),
-                2,
-                3,
-                temperature,
-                probs.as_mut_ptr(),
-            ) {
-                return Err("Invalid d1 scores".into());
-            }
         }
-        Ok(probs[0])
+        logits
     }
+}
+
+/// Tokens carry a question number (zero for shared state). Each read selects
+/// a hidden row and either a vocabulary ID or a complemented local state row.
+#[derive(Default)]
+pub struct Sequence {
+    pub tokens: Vec<[u32; 2]>,
+    pub reads: Vec<[u32; 2]>,
 }

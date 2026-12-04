@@ -214,7 +214,10 @@ def load(checkpoint):
 
 @torch.inference_mode()
 def run(model, graphs, checkpoint):
+    from .swiglu import enable
+
     graphs.native_text = NativeText()
+    enable(graphs.lm)
     for line in sys.stdin:
         request = json.loads(line)
         result = model.system_one(request["state"], request["questions"])

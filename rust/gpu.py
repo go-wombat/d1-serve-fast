@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from transformers import AutoConfig, AutoModel
 
+from d1_serve_fast.graphs import input_views
 from d1_serve_fast.server import SHARED_INPUT, fuse_linears, main
 
 from .mapped import Scores
@@ -33,13 +34,38 @@ class Allocation:
 class NativeText(Scores):
     def __init__(self):
         super().__init__()
-        lib = c.CDLL(str(Path(__file__).parent / "target/release/libd1_rows.so"))
+        lib = self.lib = c.CDLL(
+            str(Path(__file__).parent / "target/release/libd1_rows.so")
+        )
         p, n = c.c_void_p, c.c_size_t
-        self.fill = lib.pack
-        self.fill.argtypes = [p, n, p, n, p, n, c.c_int64, p, n, n, n]
-        self.fill.restype = c.c_bool
+        lib.inputs_alloc.argtypes = [n, c.POINTER(p)]
+        lib.inputs_alloc.restype = p
+        for release in (lib.inputs_free_host, lib.weights_free):
+            release.argtypes = [p]
+            release.restype = None
+        lib.inputs_copy.argtypes = [p, n, p, n, p, n, c.c_int64, p, n, n, n, p, p]
+        lib.inputs_copy.restype = c.c_bool
 
-    def pack(self, inputs, rows, at, pad):
+    def inputs(self, length, max_rows, max_slots):
+        return NativeInputs(self.lib, length, max_rows, max_slots)
+
+
+class NativeInputs:
+    def __init__(self, lib, length, max_rows, max_slots):
+        self.layout = length, max_slots, max_rows + 2
+        size = 8 * (2 * length + max_slots) + 4 * (max_rows + 2)
+        self.host = c.c_void_p()
+        self.ptr = lib.inputs_alloc(size, c.byref(self.host))
+        if not self.ptr:
+            raise MemoryError("Cannot allocate CUDA graph inputs")
+        weakref.finalize(self, lib.inputs_free_host, self.host).atexit = False
+        device = storage(lib, self.ptr, size, "graph inputs")
+        self.views = input_views(torch, device, length, max_slots)
+        self.fill = lib.inputs_copy
+
+    def copy(self, rows, at, pad, text_rows=None):
+        if text_rows is not None:
+            raise ValueError("Native inputs require GPU embeddings")
         tokens = np.asarray(
             rows[0] if len(rows) == 1 else [v for row in rows for v in row],
             dtype=np.int64,
@@ -54,12 +80,12 @@ class NativeText(Scores):
             slots.ctypes.data,
             len(slots),
             pad,
-            inputs.host.data_ptr(),
-            len(inputs.ids),
-            len(inputs.slots),
-            len(inputs.ends),
+            self.host,
+            *self.layout,
+            self.ptr,
+            torch.cuda.current_stream().cuda_stream,
         ):
-            raise ValueError("Invalid packed text layout")
+            raise RuntimeError("Cannot pack or upload graph inputs")
 
 
 def storage(lib, ptr, size, name):

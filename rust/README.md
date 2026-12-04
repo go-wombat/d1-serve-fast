@@ -14,7 +14,9 @@ printf '%s\n' '{"state":"Please send the invoice tomorrow.","questions":{"q":{"t
 
 Rust maps the checkpoint and converts linear weights on the CPU to rowwise E4M3FN. It uploads fused projections with their FP32 scales in shared CUDA allocations. The tied 500 MiB BF16 vocabulary stays on the GPU. The loader skips vision. The upload is **1,901.3 MiB** for 229 text parameters including scales, down from **3,297.4 MiB** for 286 BF16 parameters before fusion. These figures measure weight transfers only. Both paths ultimately use FP8 projections.
 
-Python tokenizes and identifies answer slots. Rust packs token IDs, positions, absolute slot offsets and segment boundaries into the existing graph buffer and scores compact answers. PyTorch still owns graph buffers and runs inference with TorchAO activation quantization. The regular HTTP worker is unchanged.
+Python tokenizes and identifies answer slots. Rust allocates a pinned host buffer and a GPU input buffer for each graph size. It packs token IDs, positions, answer offsets and segment boundaries, then copies them on the current CUDA stream. The copy finishes before the worker can reuse the host buffer. PyTorch views retain the GPU allocation at the same address across replays. PyTorch still captures and runs the forward pass with TorchAO activation quantization. Rust scores compact answers. The regular HTTP worker is unchanged.
+
+See [CUDA memory management](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__MEMORY.html) for pinned transfers and [FlashInfer](https://arxiv.org/html/2501.01005v1) for the fixed-address constraint during graph replay.
 
 ### Desktop results
 
@@ -25,8 +27,9 @@ RTX PRO 2000, CUDA 13, Rust 1.88. Each run used the same 116 short synthetic tex
 | Original loader | 6.865 ms |
 | Earlier Rust BF16 upload with TorchAO conversion | 6.854 ms |
 | Rust FP8 upload and input packing | 6.858 ms |
+| Rust also allocates and copies graph inputs | 6.895 ms |
 
-There is no clear latency gain. All 333 tensor fingerprints matched the original, including scales and rotary buffers. A two-row input with padding and reordered slots matched the Python buffer byte for byte. At a threshold of 0.5 all 116 decisions matched the reference. Probabilities differed on 107 texts by up to 0.02146. Earlier runs also showed variation before scoring. Its cause remains unresolved.
+There is no clear latency gain. All 333 tensor fingerprints matched the original, including scales and rotary buffers. On a separate CUDA stream, all four input views matched the Python reference for two packed rows with reordered slots and again after reusing the buffers for one shorter row. At a threshold of 0.5 all 116 decisions matched the reference. Probabilities differed on 107 texts by up to 0.02146. Earlier runs also showed variation before scoring. Its cause remains unresolved.
 
 ## File-backed vocabulary experiment
 

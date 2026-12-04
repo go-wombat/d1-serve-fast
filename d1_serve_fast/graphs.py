@@ -31,6 +31,12 @@ class _OptionScores(NamedTuple):
     forms: np.ndarray
 
 
+def input_views(torch, buffer, length, max_slots):
+    size = 8 * (2 * length + max_slots)
+    ids, pos, slots = buffer[:size].view(torch.long).split([length, length, max_slots])
+    return ids[None], buffer[size:].view(torch.int32), pos[None], slots
+
+
 class _PackedInputs:
     """One reusable CPU allocation and one blocking copy per replay. The worker owns these buffers."""
 
@@ -43,8 +49,7 @@ class _PackedInputs:
         self.ids, self.pos, self.slots = np.split(words, [length, 2 * length])
         self.ends = self.host.numpy()[size:].view(np.int32)
         self.sequence = np.arange(length)
-        ids, pos, slots = self.device[:size].view(torch.long).split([length, length, max_slots])
-        self.views = ids[None], self.device[size:].view(torch.int32), pos[None], slots
+        self.views = input_views(torch, self.device, length, max_slots)
 
     def copy(self, rows, at, pad, text_rows=None):
         self.ends.fill(len(self.ids))
@@ -233,7 +238,11 @@ class GraphPath:
         torch = self.torch
         if self.pool is None:
             self.pool = torch.cuda.graph_pool_handle()
-        inputs = self.inputs[length] = _PackedInputs(torch, self.device, length, self.max_rows, self.max_slots)
+        if self.native_text is None:
+            inputs = _PackedInputs(torch, self.device, length, self.max_rows, self.max_slots)
+        else:
+            inputs = self.native_text.inputs(length, self.max_rows, self.max_slots)
+        self.inputs[length] = inputs
         inputs.copy([[self.pad] * (length - 1)], [], self.pad, self.text_rows)
         ids, cu, pos, slots = inputs.views
         torch._dynamo.mark_dynamic(ids, 1)
@@ -263,12 +272,7 @@ class GraphPath:
         """Rows packed back to back in one replay; `at`: (row, position in the row) of each slot, in order."""
         length = self.bucket(sum(map(len, rows)))
         graph, _, _, _, _, out = self.graphs.get(length) or self.capture(length)
-        inputs = self.inputs[length]
-        if self.native_text is None:
-            inputs.copy(rows, at, self.pad, self.text_rows)
-        else:
-            self.native_text.pack(inputs, rows, at, self.pad)
-            inputs.device.copy_(inputs.host)
+        self.inputs[length].copy(rows, at, self.pad, self.text_rows)
         graph.replay()
         self.replays += 1
         return out[:len(at)].clone()

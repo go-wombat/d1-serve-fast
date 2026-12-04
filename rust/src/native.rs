@@ -75,8 +75,8 @@ extern "C" {
     fn cudaGraphExecDestroy(g: P) -> i32;
     fn text_embed(m: i32, ids: P, table: P, h: P, s: P);
     fn text_residual(m: i32, h: P, x: P, gain: P, s: P);
-    fn text_conv(m: i32, x: P, w: P, ids: P, out: P, s: P);
-    fn text_attention(m: i32, x: P, qg: P, kg: P, ids: P, sliding: i32, out: P, s: P);
+    fn text_conv(m: i32, x: P, w: P, ids: P, start: i32, out: P, s: P);
+    fn text_attention(m: i32, x: P, qg: P, kg: P, ids: P, sliding: i32, start: i32, out: P, s: P);
     fn text_swiglu(m: i32, x: P, q: P, scales: P, s: P);
     fn text_readout(n: i32, h: P, g: P, table: P, ids: P, out: P, s: P);
 }
@@ -251,7 +251,7 @@ impl Drop for Nvfp4 {
 // Every captured graph refers to these same allocations. Requests run serially.
 pub struct Engine {
     stream: P,
-    graphs: HashMap<(i32, bool), P>,
+    graphs: HashMap<(i32, bool, i32), P>,
     path: CString,
     vision: Option<vision::Vision>,
     table: Device,
@@ -392,11 +392,11 @@ impl Engine {
             logits: Device::new(MAX_LOGITS * 4),
         }
     }
-    unsafe fn forward(&self, m: i32, embed: bool) {
+    unsafe fn forward(&self, m: i32, embed: bool, start: i32) {
         let s = self.stream;
         let (h, tmp, wide, q, sc) = (self.h.0, self.tmp.0, self.wide.0, self.q.0, self.scale.0);
         let bf16 = self.precision == Precision::Bf16;
-        let convert = |x: P, gain: P| {
+        let convert = |m, x: P, gain: P| {
             if bf16 {
                 text_rms_bf16(m, x, gain, q, s);
             } else if self.precision == Precision::Int8 {
@@ -405,7 +405,7 @@ impl Engine {
                 check(projections::quantize_rows(m, x, gain, 1e-5, q, sc, s));
             }
         };
-        let mm = |w: &Matrix, out| {
+        let mm = |m, w: &Matrix, out| {
             if bf16 {
                 return check(blas_mm(
                     self.blas, m, w.n, w.k, q, w.data.0, out, w.n, false,
@@ -442,7 +442,7 @@ impl Engine {
                 s,
             ));
         };
-        let mlp = |w: &Matrix, out| {
+        let mlp = |m, w: &Matrix, out| {
             if let Some(fp4) = &self.nvfp4 {
                 check(project4(
                     fp4.handle,
@@ -459,30 +459,43 @@ impl Engine {
                     s,
                 ));
             } else {
-                mm(w, out);
+                mm(m, w, out);
             }
         };
         if embed {
             text_embed(m, self.ids.0, self.table.0, h, s);
         }
-        for l in &self.layers {
-            convert(h, l.norms[0].0);
-            mm(&l.input, wide);
-            // BF16 mixer outputs can feed cuBLAS directly.
+        for (i, l) in self.layers.iter().enumerate() {
+            // The penultimate attention still needs every key and value.
+            let input_start = if i + 1 == self.layers.len() { start } else { 0 };
+            let output_start = if i + 2 >= self.layers.len() { start } else { 0 };
+            let rows = m - input_start;
+            convert(rows, h.byte_add(input_start as usize * 4096), l.norms[0].0);
+            mm(rows, &l.input, wide);
             let mixed = if bf16 { q } else { tmp };
             match &l.mix {
-                Mixer::Conv(w) => text_conv(m, wide, w.0, self.ids.0, mixed, s),
-                Mixer::Attention { q, k, sliding } => {
-                    text_attention(m, wide, q.0, k.0, self.ids.0, *sliding as i32, mixed, s)
-                }
+                Mixer::Conv(w) => text_conv(rows, wide, w.0, self.ids.0, input_start, mixed, s),
+                Mixer::Attention { q, k, sliding } => text_attention(
+                    rows,
+                    wide,
+                    q.0,
+                    k.0,
+                    self.ids.0,
+                    *sliding as i32,
+                    output_start,
+                    mixed,
+                    s,
+                ),
             }
+            let m = m - output_start;
+            let h = h.byte_add(output_start as usize * 4096);
             if !bf16 {
-                convert(tmp, null_mut());
+                convert(m, tmp, null_mut());
             }
-            mm(&l.output, tmp);
+            mm(m, &l.output, tmp);
             text_residual(m, h, tmp, l.norms[1].0, s);
-            convert(h, l.norms[2].0);
-            mlp(&l.up, wide);
+            convert(m, h, l.norms[2].0);
+            mlp(m, &l.up, wide);
             if bf16 {
                 text_gate_bf16(m, wide, q, s);
             } else if self.precision == Precision::Int8 {
@@ -490,7 +503,7 @@ impl Engine {
             } else {
                 text_swiglu(m, wide, q, sc, s);
             }
-            mlp(&l.down, tmp);
+            mlp(m, &l.down, tmp);
             text_residual(m, h, tmp, l.norms[3].0, s);
         }
         text_readout(
@@ -503,10 +516,10 @@ impl Engine {
             s,
         );
     }
-    unsafe fn capture(&self, m: i32, embed: bool) -> P {
+    unsafe fn capture(&self, m: i32, embed: bool, start: i32) -> P {
         let s = self.stream;
         check(cudaStreamBeginCapture(s, 0));
-        self.forward(m, embed);
+        self.forward(m, embed, start);
         let (mut graph, mut exec) = (null_mut(), null_mut());
         check(cudaStreamEndCapture(s, &mut graph));
         check(cudaGraphInstantiate(&mut exec, graph, 0));
@@ -590,9 +603,29 @@ impl Engine {
             // Text-only graphs retain their fused launch path. Image graphs start
             // after embedding so replay cannot overwrite projected image rows.
             let embed = seqs.iter().all(|s| s.pictures.is_empty());
-            let key = (m, embed);
+            // Keep six predecessors for the final seven-tap convolution.
+            // Fixed suffix sizes share graphs across all padding lengths.
+            // Span pointers can read arbitrary hidden rows and need the full pass.
+            let suffix = if m < 512 { 32 } else { 144 };
+            let start = if m > suffix
+                && seqs.len() == 1
+                && matches!(self.layers.last().unwrap().mix, Mixer::Conv(_))
+                && matches!(
+                    self.layers[self.layers.len() - 2].mix,
+                    Mixer::Attention { .. }
+                )
+                && seqs[0]
+                    .reads
+                    .iter()
+                    .all(|&[row, id]| id < 128000 && row >= (m - suffix + 6) as u32)
+            {
+                m - suffix
+            } else {
+                0
+            };
+            let key = (m, embed, start);
             if !self.graphs.contains_key(&key) {
-                let g = self.capture(m, embed);
+                let g = self.capture(m, embed, start);
                 self.graphs.insert(key, g);
             }
             if !embed {

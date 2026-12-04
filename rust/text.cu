@@ -39,13 +39,13 @@ __global__ void residual(B *h, const B *x, const B *gain) {
         h[base + j] = float(h[base + j]) + float(x[base + j]) * inv * float(gain[j]);
 }
 
-__global__ void convolution(const B *x, const B *w, const int *ids, B *out) {
+__global__ void convolution(const B *x, const B *w, const int *ids, int start, B *out) {
     int r = blockIdx.x, j = blockIdx.y * 256 + threadIdx.x;
     float sum = 0;
 #pragma unroll
     for (int i = 0; i < 7; ++i) {
         int t = r + i - 6;
-        if (t >= ids[1 + 4 * r + 1]) {
+        if (t >= 0 && start + t >= ids[1 + 4 * (start + r) + 1]) {
             const B *p = x + t * 6144 + j;
             sum += float(p[0]) * float(p[4096]) * float(w[j * 7 + i]);
         }
@@ -81,13 +81,13 @@ __global__ void rotate(B *x, const B *qg, const B *kg, const int *ids, bool slid
 // Each query tile streams keys in chunks of at most 256. Keep a running
 // maximum, denominator and weighted values across chunks.
 template <bool Vision = false>
-__global__ void attend(const B *x, const int *ids, bool sliding, B *out, int valid = 0) {
+__global__ void attend(const B *x, const int *ids, bool sliding, B *out, int valid = 0, int start = 0) {
     constexpr int dim = Vision ? 64 : 128, stride = Vision ? 2048 : 3088;
     using namespace nvcuda::wmma;
     extern __shared__ __align__(32) unsigned char storage[];
     __shared__ float peak[16], sum[16], rescale[16];
     float *scores = reinterpret_cast<float *>(storage);
-    int m = gridDim.x * 16, width = min(m, 256), base = blockIdx.x * 16, h = blockIdx.y;
+    int m = start + gridDim.x * 16, width = min(m, 256), base = start + blockIdx.x * 16, h = blockIdx.y;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     B *prob = reinterpret_cast<B *>(scores + 16 * max(width, 64));
     const B *q = x + base * stride + h * dim, *k = x + 16 * dim + (h / (Vision ? 2 : 4)) * dim;
@@ -181,7 +181,7 @@ __global__ void attend(const B *x, const int *ids, bool sliding, B *out, int val
             int i = lane + 32 * j, r = base + i / 16;
             float gate = Vision ? 1.f : 1.f / (1.f + expf(-float(x[r * stride + 3072 + h])));
             if (!Vision || r < valid)
-                out[r * (16 * dim) + h * dim + warp * 16 + part * 64 + i % 16] =
+                out[(r - start) * (16 * dim) + h * dim + warp * 16 + part * 64 + i % 16] =
                     float(B(acc[part][j] / sum[i / 16])) * gate;
         }
 }
@@ -257,14 +257,14 @@ void text_embed(int m, const int *ids, const B *table, B *h, cudaStream_t s) {
 void text_residual(int m, B *h, const B *x, const B *gain, cudaStream_t s) {
     residual<<<m, 256, 0, s>>>(h, x, gain);
 }
-void text_conv(int m, const B *x, const B *w, const int *ids, B *out, cudaStream_t s) {
-    convolution<<<dim3(m, 8), 256, 0, s>>>(x, w, ids, out);
+void text_conv(int m, const B *x, const B *w, const int *ids, int start, B *out, cudaStream_t s) {
+    convolution<<<dim3(m, 8), 256, 0, s>>>(x, w, ids, start, out);
 }
-void text_attention(int m, B *x, const B *qg, const B *kg, const int *ids, int sliding, B *out,
+void text_attention(int m, B *x, const B *qg, const B *kg, const int *ids, int sliding, int start, B *out,
                     cudaStream_t s) {
     rotate<<<dim3(m, 5), 128, 0, s>>>(x, qg, kg, ids, sliding);
-    attend<false><<<dim3(m / 16, 16), 128, 16 * (4 * max(min(m, 256), 64) + 2 * min(m, 256)), s>>>(
-        x, ids, sliding, out);
+    attend<false><<<dim3((m - start) / 16, 16), 128, 16 * (4 * max(min(m, 256), 64) + 2 * min(m, 256)), s>>>(
+        x, ids, sliding, out, 0, start);
 }
 void text_readout(int n, const B *h, const B *g, const B *table, const int *ids, float *out,
                   cudaStream_t s) {

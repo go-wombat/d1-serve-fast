@@ -35,20 +35,29 @@ __global__ void vision_norm(const B *x, const B *gain, const B *bias, B *out) {
     }
     store_bf16<4>(out + base, v);
 }
+// A thread takes four channels: their 36 weights are contiguous, and each tap reads four values at once.
 __global__ void vision_conv(const B *x, const B *weight, B *out, int h, int w) {
     int r = blockIdx.x, y = r / 4 / (w / 2) * 2 + r / 2 % 2, col = r / 4 % (w / 2) * 2 + r % 2;
-    for (int i = threadIdx.x; i < 1024; i += 256) {
-        float sum = 0;
-        for (int dy = -1; dy <= 1; dy++)
-            for (int dx = -1; dx <= 1; dx++) {
-                if (y + dy < 0 || y + dy >= h || col + dx < 0 || col + dx >= w)
-                    continue;
-                const B *p = x + 3072 * patch_row(y + dy, col + dx, w) + i;
-                sum += float(B(float(p[0]) * float(p[2048]))) *
-                       float(weight[i * 9 + (dy + 1) * 3 + dx + 1]);
-            }
-        out[r * 1024 + i] = B(float(B(sum)) * float(x[r * 3072 + 1024 + i]));
-    }
+    int i = threadIdx.x * 4;
+    float taps[36], sum[4] = {};
+    for (int j = 0; j < 9; ++j)
+        load_bf16<4>(weight + i * 9 + 4 * j, taps + 4 * j);
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            if (y + dy < 0 || y + dy >= h || col + dx < 0 || col + dx >= w)
+                continue;
+            const B *p = x + 3072 * patch_row(y + dy, col + dx, w) + i;
+            float a[4], b[4];
+            load_bf16<4>(p, a);
+            load_bf16<4>(p + 2048, b);
+            for (int c = 0; c < 4; ++c)
+                sum[c] += float(B(a[c] * b[c])) * taps[c * 9 + (dy + 1) * 3 + dx + 1];
+        }
+    float gate[4];
+    load_bf16<4>(x + r * 3072 + 1024 + i, gate);
+    for (int c = 0; c < 4; ++c)
+        sum[c] = float(B(sum[c])) * gate[c];
+    store_bf16<4>(out + r * 1024 + i, sum);
 }
 __global__ void vision_rotate(B *qkv, const B *qg, const B *kg, int w) {
     int r = blockIdx.x, head = threadIdx.x / 32 + blockIdx.y * 8, i = threadIdx.x % 32;

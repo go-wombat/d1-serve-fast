@@ -68,18 +68,28 @@ __global__ void residual(B *h, const B *x, const B *gain) {
     store_bf16<8>(h + base, a);
 }
 
+// A thread takes eight channels: their 56 weights are contiguous, and each tap reads eight values at once.
 __global__ void convolution(const B *x, const B *w, const int *ids, int start, B *out) {
-    int r = blockIdx.x, j = blockIdx.y * 256 + threadIdx.x;
-    float sum = 0;
+    int r = blockIdx.x, j = threadIdx.x * 8, first = ids[1 + 4 * (start + r) + 1];
+    float taps[56], sum[8] = {};
+    for (int i = 0; i < 7; ++i)
+        load_bf16<8>(w + j * 7 + 8 * i, taps + 8 * i);
 #pragma unroll
     for (int i = 0; i < 7; ++i) {
         int t = r + i - 6;
-        if (t >= 0 && start + t >= ids[1 + 4 * (start + r) + 1]) {
-            const B *p = x + t * 6144 + j;
-            sum += float(p[0]) * float(p[4096]) * float(w[j * 7 + i]);
+        if (t >= 0 && start + t >= first) {
+            float a[8], b[8];
+            load_bf16<8>(x + t * 6144 + j, a);
+            load_bf16<8>(x + t * 6144 + 4096 + j, b);
+            for (int c = 0; c < 8; ++c)
+                sum[c] += a[c] * b[c] * taps[c * 7 + i];
         }
     }
-    out[r * 2048 + j] = float(x[r * 6144 + 2048 + j]) * sum;
+    float gate[8];
+    load_bf16<8>(x + r * 6144 + 2048 + j, gate);
+    for (int c = 0; c < 8; ++c)
+        sum[c] = gate[c] * sum[c];
+    store_bf16<8>(out + r * 2048 + j, sum);
 }
 
 // Four warps normalize and rotate four heads in place. Full attention
@@ -309,7 +319,7 @@ void text_residual(int m, B *h, const B *x, const B *gain, cudaStream_t s) {
     residual<<<m, 256, 0, s>>>(h, x, gain);
 }
 void text_conv(int m, const B *x, const B *w, const int *ids, int start, B *out, cudaStream_t s) {
-    convolution<<<dim3(m, 8), 256, 0, s>>>(x, w, ids, start, out);
+    convolution<<<m, 256, 0, s>>>(x, w, ids, start, out);
 }
 void text_attention(int m, B *x, const B *qg, const B *kg, const int *ids, int sliding, int start, B *out,
                     cudaStream_t s) {

@@ -4,11 +4,18 @@ use safetensors::{tensor::Metadata, Dtype, SafeTensors};
 use std::{
     ffi::{c_char, c_void, CStr, OsStr},
     fs::File,
-    os::unix::ffi::OsStrExt,
+    os::{fd::AsRawFd, unix::ffi::OsStrExt},
     ptr, slice,
 };
 
-#[link(name = "libcudart.so.13", kind = "dylib", modifiers = "+verbatim")]
+#[cfg_attr(
+    not(d1_orin),
+    link(name = "libcudart.so.13", kind = "dylib", modifiers = "+verbatim")
+)]
+#[cfg_attr(
+    d1_orin,
+    link(name = "libcudart.so.12", kind = "dylib", modifiers = "+verbatim")
+)]
 extern "C" {
     fn cudaMallocHost(data: *mut *mut c_void, bytes: usize) -> i32;
     fn cudaFreeHost(data: *mut c_void) -> i32;
@@ -25,7 +32,12 @@ extern "C" {
     pub(super) fn cudaStreamSynchronize(stream: *mut c_void) -> i32;
 }
 
+extern "C" {
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+}
+
 struct Checkpoint {
+    source: File,
     file: Mmap,
     start: usize,
     metadata: Metadata,
@@ -33,10 +45,17 @@ struct Checkpoint {
 
 // The native loader calls this between layers after synchronous uploads.
 // No tensor slice is live, and the read-only checkpoint remains immutable.
+// Unmapping leaves the pages in the file cache; drop them there too. On a
+// Jetson the cache shares memory with the GPU, and CUDA allocations failed
+// with gigabytes "available" while the checkpoint's pages filled the cache.
 #[cfg(feature = "native")]
 pub(super) unsafe fn discard_pages(handle: *mut c_void) {
-    let file = &(*handle.cast::<Checkpoint>()).file;
-    let _ = file.unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    let checkpoint = &*handle.cast::<Checkpoint>();
+    let _ = checkpoint
+        .file
+        .unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
+    posix_fadvise(checkpoint.source.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED);
 }
 
 /// # Safety
@@ -44,11 +63,11 @@ pub(super) unsafe fn discard_pages(handle: *mut c_void) {
 #[no_mangle]
 pub unsafe extern "C" fn weights_open(path: *const c_char) -> *mut c_void {
     let open = || -> Result<Checkpoint, Box<dyn std::error::Error>> {
-        let file = Mmap::map(&File::open(OsStr::from_bytes(
-            CStr::from_ptr(path).to_bytes(),
-        ))?)?;
+        let source = File::open(OsStr::from_bytes(CStr::from_ptr(path).to_bytes()))?;
+        let file = Mmap::map(&source)?;
         let (header, metadata) = SafeTensors::read_metadata(&file)?;
         Ok(Checkpoint {
+            source,
             file,
             start: 8 + header,
             metadata,

@@ -16,7 +16,6 @@ use std::{
 };
 pub use vision::Picture;
 type P = *mut c_void;
-const INT8_WORK: usize = 256 * 15360 * 4;
 pub const MAX: usize = 8192;
 pub const MAX_LOGITS: usize = 262144;
 const HIDDEN_BYTES: usize = 2048 * size_of::<u16>();
@@ -36,20 +35,7 @@ extern "C" {
         add: bool,
     ) -> i32;
     fn text_int8(m: i32, x: P, gain: P, gate: bool, q: P, sc: P, s: P);
-    fn project_int8(
-        handle: P,
-        m: i32,
-        n: i32,
-        k: i32,
-        x: P,
-        w: P,
-        xs: P,
-        ws: P,
-        out: P,
-        acc: P,
-        bytes: usize,
-        s: P,
-    ) -> i32;
+    fn project_int8(m: i32, n: i32, k: i32, x: P, w: P, xs: P, ws: P, out: P, s: P) -> i32;
     fn text_device(sm: *mut i32) -> i32;
     fn text_rms_bf16(m: i32, x: P, gain: P, out: P, s: P);
     fn text_gate_bf16(m: i32, x: P, out: P, s: P);
@@ -105,7 +91,11 @@ impl Drop for Device {
 struct File(P);
 impl Drop for File {
     fn drop(&mut self) {
-        unsafe { gpu::weights_close(self.0) }
+        // The last tensors (the vocabulary, the projector) leave the file cache too.
+        unsafe {
+            gpu::discard_pages(self.0);
+            gpu::weights_close(self.0)
+        }
     }
 }
 impl File {
@@ -373,7 +363,7 @@ impl Engine {
         let mut stream = null_mut();
         unsafe { check(cudaStreamCreateWithFlags(&mut stream, 1)) };
         let mut blas = null_mut();
-        if precision != Precision::Fp8 {
+        if precision == Precision::Bf16 {
             unsafe { check(blas_open(&mut blas, stream)) };
         }
         Self {
@@ -394,13 +384,7 @@ impl Engine {
             tmp: Device::new(512 * HIDDEN_BYTES),
             q: Device::new(512 * 7680 * if precision == Precision::Bf16 { 2 } else { 1 }),
             scale: Device::new(512 * 4),
-            scratch: Device::new(if nvfp4 {
-                Nvfp4::WORK
-            } else if precision == Precision::Int8 {
-                INT8_WORK
-            } else {
-                1 << 20
-            }),
+            scratch: Device::new(if nvfp4 { Nvfp4::WORK } else { 1 << 20 }),
             nvfp4: nvfp4.then(Nvfp4::new),
             logits: Device::new(MAX_LOGITS * 4),
         }
@@ -447,20 +431,7 @@ impl Engine {
         } else {
             let scales = w.data.0.add((w.n * w.k) as usize);
             if self.precision == Precision::Int8 {
-                return check(project_int8(
-                    self.blas,
-                    m,
-                    w.n,
-                    w.k,
-                    q,
-                    w.data.0,
-                    sc,
-                    scales,
-                    out,
-                    self.scratch.0,
-                    INT8_WORK,
-                    s,
-                ));
+                return check(project_int8(m, w.n, w.k, q, w.data.0, sc, scales, out, s));
             }
             check(projections::project(
                 m,

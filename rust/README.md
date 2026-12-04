@@ -11,7 +11,7 @@ One Linux x86-64 image selects its language kernels from the visible GPU at star
 | Setting | Execution |
 |---|---|
 | `auto` (default) | FP8 on SM120, rowwise INT8 elsewhere from SM80 onward |
-| `int8` | cuBLAS W8A8 with INT32 accumulation and per-row scales |
+| `int8` | CUTLASS W8A8 with INT32 accumulation and per-row scales applied in the epilogue |
 | `bf16` | Unquantized checkpoint matrices with cuBLAS and FP32 accumulation |
 | `fp8` | SM120 only, with optional `D1_NVFP4_MLP=1` |
 
@@ -70,6 +70,41 @@ Extraction keeps the source text when normalization returns null. Units are labe
 For an estimate, add `"range": [0, 40], "step": 1` to a number question. The worker scores up to 128 evenly spaced values and returns the median and calibrated 10th and 90th percentiles. Omitting the step uses 128 values.
 
 Each question set shares the state prefix. The checkpoint sets the number of questions per set. Each set must fit 8,192 tokens including prompt formatting and 262,144 output logits. Tiled attention streams keys. The GPU workspace grows on demand and stays allocated for reuse.
+
+### Jetson Orin Nano
+
+The same worker runs on a Jetson Orin Nano 8 GB (SM87, JetPack 6, L4T R36.4, CUDA 12.6) with INT8 language projections and the BF16 vision encoder. Build on the device with Rust 1.88 and CUTLASS 4.3.3. `D1_ARCH=sm87` compiles for SM87 alone, links the CUDA 12 libraries and replaces the SM120a FP8 and NVFP4 units with stubs that fail if called.
+
+```sh
+export CUTLASS=/path/to/cutlass-4.3.3 D1_ARCH=sm87 PATH="/usr/local/cuda/bin:$PATH"
+RUSTFLAGS="-L native=/usr/local/cuda/lib64" cargo build --release --locked --manifest-path rust/Cargo.toml --features native --bin d1-text
+LD_LIBRARY_PATH=/usr/local/cuda/lib64 rust/target/release/d1-text /models/checkpoint --listen 127.0.0.1:18080
+```
+
+Measured on 2026-12-04 against the Python server on the same device: stock is the checkpoint's own engine, the recipe is d1-serve-fast 0.1.9 INT8 with the Orin changes of branch `orin-recipe` (inductor's autotuned INT8 kernels, the vision tower in TensorRT FP16). Box questions over loopback HTTP, one at a time, inference time as the server reports it.
+
+| Box question | Stock | Recipe | Rust |
+|---|---:|---:|---:|
+| 60 thermal frames, 640×512 (413 tokens), median | 399 ms | 191 ms | **168 ms** |
+| 52 synthetic crops, 384×384 (237 tokens), median | 233 ms | 117 ms | **90 ms** |
+| Memory used by d1 (MemAvailable before and while serving) | | 5.6 GB | **2.7 GB** |
+
+| 52 synthetic crops with true boxes | Stock | Recipe | Rust |
+|---|---:|---:|---:|
+| IoU with the true box | 0.557 | 0.560 | 0.557 |
+| Presence answers differing from stock | | 0 | 0 |
+| IoU with stock where both found the object (lowest) | | 0.969 (0.880) | 0.971 (0.914) |
+
+On the 90 frames, the Rust worker's presence answer differed from stock on one, as the recipe's did, with IoU 0.978 against stock where both found the object.
+
+Changes made for the Orin. They apply to every build; the RTX PRO 2000 has not been measured again since:
+
+- INT8 projections in CUTLASS with both scales applied in the epilogue ([int8.cu](int8.cu)), in place of cuBLAS INT32 output and a rescaling pass. The values are the same: INT32 sums are exact at these sizes. On the Orin, d1's shapes for a frame ran at about 20 TOPS, against 15.4 for PyTorch's cuBLAS INT8 at 8192³. Tiles are the fastest of six for each shape on the Orin.
+- INT8 activations are rounded to BF16 where the model rounds, after RMSNorm and after SwiGLU. With FP32 there, one crop's presence answer differed from stock.
+- The vision tower's attention uses FlashAttention-2 on BF16 tensor cores ([vision.cu](vision.cu)). For a frame it takes 1.3 ms per layer instead of 10.4 ms with `attend<true>`. On random inputs the outputs stayed within one BF16 step of `attend<true>`.
+- The loader drops the checkpoint's pages from the file cache with `posix_fadvise`, not only from the mapping. On the Jetson the cache shares memory with the GPU: while it held the checkpoint, a 32 MB CUDA allocation failed with 4.5 GB available.
+
+Loading takes about 46 s: the Orin's CPU quantizes the weights.
 
 ### Images
 

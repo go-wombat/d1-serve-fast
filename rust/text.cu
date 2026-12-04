@@ -286,8 +286,10 @@ __global__ void int8_rows(const B *x, const B *gain, signed char *q, float *scal
     for (int i = 0; i < width / 256; ++i) {
         int j = t + 256 * i;
         float v = x[j];
+        // BF16 where the model rounds (SwiGLU, then RMSNorm below): on the Orin's boxes this matched the
+        // checkpoint's presence answers where FP32 here changed one in 52.
         if (Gate)
-            v = (v / (1.f + expf(-v))) * float(x[j + width]);
+            v = float(B(float(B(v / (1.f + expf(-v)))) * float(x[j + width])));
         values[i] = v;
         if (gain) ss += v * v;
     }
@@ -295,7 +297,7 @@ __global__ void int8_rows(const B *x, const B *gain, signed char *q, float *scal
     float peak = 0;
 #pragma unroll
     for (int i = 0; i < width / 256; ++i) {
-        if (gain) values[i] *= inv * float(gain[t + 256 * i]);
+        if (gain) values[i] = float(B(float(B(values[i] * inv)) * float(gain[t + 256 * i])));
         peak = fmaxf(peak, fabsf(values[i]));
     }
     __shared__ unsigned maxima[8];
@@ -310,31 +312,9 @@ __global__ void int8_rows(const B *x, const B *gain, signed char *q, float *scal
         q[r * width + t + 256 * i] = __float2int_rn(values[i] / scale);
 }
 
-__global__ void rescale_int8(int n, const int *acc, const float *xs, const float *ws, B *out) {
-    int j = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
-    if (j < n) out[r*n+j] = float(acc[r*n+j]) * xs[r] * ws[j];
-}
-
 extern "C" void text_int8(int m, const B *x, const B *gain, bool gate, signed char *q,
                            float *scales, cudaStream_t s) {
     if (gate) int8_rows<true><<<m, 256, 0, s>>>(x, nullptr, q, scales);
     else int8_rows<false><<<m, 256, 0, s>>>(x, gain, q, scales);
 }
-
-extern "C" int project_int8(cublasHandle_t handle, int m, int n, int k, const signed char *x,
-                            const signed char *w, const float *xs, const float *ws, B *out,
-                            int *acc, size_t bytes, cudaStream_t s) {
-    // Bound the temporary INT32 output even for an 8K request.
-    int rows = bytes / (sizeof(int) * n);
-    if (!rows) return CUBLAS_STATUS_INVALID_VALUE;
-    int alpha = 1, beta = 0;
-    for (int r = 0; r < m; r += rows) {
-        int count = min(rows, m - r);
-        auto rc = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, count, k, &alpha,
-                               w, CUDA_R_8I, k, x + r*k, CUDA_R_8I, k, &beta,
-                               acc, CUDA_R_32I, n, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
-        if (rc != CUBLAS_STATUS_SUCCESS) return rc;
-        rescale_int8<<<dim3((n+255)/256, count), 256, 0, s>>>(n, acc, xs+r, ws, out+r*n);
-    }
-    return cudaGetLastError();
-}
+// project_int8, the INT8 projection itself, is in int8.cu.

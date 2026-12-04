@@ -94,7 +94,8 @@ fn serve(
                     200,
                     json!({
                         "status": "ok",
-                        "model": "d1",
+                        "model": if prompt.omni {"d1-Omni-2B"} else {"d1"},
+                        "audio_formats": if prompt.omni {vec!["wav"]} else {vec![]},
                         "precision": engine.precision(),
                         "engine": "rust",
                         "sm": engine.sm,

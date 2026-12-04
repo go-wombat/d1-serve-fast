@@ -272,6 +272,7 @@ void text_readout(int n, const B *h, const B *g, const B *table, const int *ids,
 }
 }
 
+#include "audio.cu"
 #include "vision.cu"
 
 // Portable W8A8. One symmetric scale per token and per output channel.

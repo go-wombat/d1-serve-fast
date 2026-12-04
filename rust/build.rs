@@ -14,6 +14,7 @@ fn main() {
         sources.extend(["text.cu", "nvfp4.cu"]);
         println!("cargo:rerun-if-changed=nvfp4.cu");
         println!("cargo:rerun-if-changed=vision.cu");
+        println!("cargo:rerun-if-changed=audio.cu");
     }
     for source in sources {
         let obj = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{source}.o"));

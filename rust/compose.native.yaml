@@ -10,10 +10,10 @@ services:
       D1_PRECISION: "${D1_PRECISION:-auto}"
       D1_NVFP4_MLP: "${D1_NVFP4_MLP:-0}"
     volumes:
-      - ./checkpoint/model.safetensors:/models/checkpoint/model.safetensors:ro
-      - ./checkpoint/config.json:/models/checkpoint/config.json:ro
-      - ./checkpoint/tokenizer.json:/models/checkpoint/tokenizer.json:ro
-      - ./checkpoint/calibration.json:/models/checkpoint/calibration.json:ro
+      - ${D1_CHECKPOINT:-./checkpoint}/model.safetensors:/models/checkpoint/model.safetensors:ro
+      - ${D1_CHECKPOINT:-./checkpoint}/config.json:/models/checkpoint/config.json:ro
+      - ${D1_CHECKPOINT:-./checkpoint}/tokenizer.json:/models/checkpoint/tokenizer.json:ro
+      - ${D1_CHECKPOINT:-./checkpoint}/calibration.json:/models/checkpoint/calibration.json:ro
     networks: [model-private]
 networks:
   model-private:

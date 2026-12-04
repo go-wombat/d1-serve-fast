@@ -1,11 +1,12 @@
 use crate::boxes;
-use d1_rows::native::{Picture, Sequence, MAX, MAX_LOGITS};
+use d1_rows::native::{Clip, Picture, Sequence, MAX, MAX_LOGITS};
 use serde_json::{json, Map, Value};
 use std::{fs, path::Path};
 use tokenizers::Tokenizer;
 
 type Result<T> = std::result::Result<T, String>;
 pub struct Prompt {
+    pub omni: bool,
     tokenizer: Tokenizer,
     specials: Vec<String>,
     calibration: Value,
@@ -54,6 +55,7 @@ impl Prompt {
         let config = read("config.json")?;
         let set_size = config["d1_set_size"].as_u64().unwrap_or(4) as usize;
         let mut p = Self {
+            omni: config["audio_encoder_config"].is_object(),
             tokenizer,
             specials,
             calibration: read("calibration.json")?,
@@ -129,11 +131,20 @@ impl Prompt {
             Ok((alias, ids))
         }
     }
-    fn question(&self, q: &Value) -> Result<(Question, String)> {
-        let instruction = q["instructions"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or("Expected text instructions")?;
+    fn clip(&self, item: &Value) -> Result<std::sync::Arc<Clip>> {
+        if !self.omni {
+            return Err("Audio requires d1-Omni-2B".into());
+        }
+        Clip::decode(item).map(std::sync::Arc::new)
+    }
+    fn question(&self, q: &Value, spoken: Option<&Clip>) -> Result<(Question, String)> {
+        let instruction = match spoken {
+            Some(_) => "",
+            None => q["instructions"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Expected text or spoken instructions")?,
+        };
         let c = &q["criteria"];
         let multiple = q["multiple"].as_bool().unwrap_or(false);
         let mut kind = q["type"].as_str().unwrap_or("choice").to_owned();
@@ -345,16 +356,18 @@ impl Prompt {
             },
             format!(
                 "{}<|im_end|>\n<|im_start|>assistant\n<think></think>",
-                self.plain(&body)
+                spoken.map(Clip::markup).unwrap_or_default() + &self.plain(&body)
             ),
         ))
     }
 
     pub fn prepare(&self, line: &str) -> Result<Request> {
         let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
-        if !v["audio"].is_null() && !v["audio"].as_array().is_some_and(Vec::is_empty) {
-            return Err("Audio is not supported".into());
-        }
+        let audio = match &v["audio"] {
+            Value::Null => &[][..],
+            Value::Array(items) => items.as_slice(),
+            _ => return Err("Expected an audio array".into()),
+        };
         let images = match &v["images"] {
             Value::Null => &[][..],
             Value::Array(items) => items.as_slice(),
@@ -383,6 +396,16 @@ impl Prompt {
             prefix.push_str("<|vision_end|>");
             pictures.push(picture);
         }
+        let mut clips = vec![];
+        for item in audio {
+            let clip = self.clip(item)?;
+            total += clip.tokens() + 2;
+            if total > MAX {
+                return Err("Media exceed context size".into());
+            }
+            prefix.push_str(&clip.markup());
+            clips.push(clip);
+        }
         let state_start = prefix.len();
         let mut positions = vec![(0, 0, 0)];
         let extract = qs
@@ -404,7 +427,12 @@ impl Prompt {
         let mut sequences = vec![];
         let mut questions = vec![];
         for (i, (name, q)) in qs.iter().enumerate() {
-            let (question, mut suffix) = self.question(q)?;
+            let spoken = if q["instructions"]["type"] == "audio" {
+                Some(self.clip(&q["instructions"]["audio"])?)
+            } else {
+                None
+            };
+            let (question, mut suffix) = self.question(q, spoken.as_deref())?;
             let first = i % self.set_size == 0;
             if first {
                 sequences.push(Sequence::default())
@@ -486,6 +514,20 @@ impl Prompt {
                     seq.pictures.push((pos, picture.clone()));
                     pos = end;
                 }
+            }
+            let mut pos = 0;
+            for clip in clips.iter().filter(|_| first).chain(spoken.iter()) {
+                let ids = enc.get_ids();
+                pos += ids[pos..]
+                    .iter()
+                    .position(|&id| id == 125031)
+                    .ok_or("Missing audio placeholder")?;
+                let end = pos + clip.tokens();
+                if end > ids.len() || ids[pos..end].iter().any(|&id| id != 125031) {
+                    return Err("Invalid audio placeholder layout".into());
+                }
+                seq.audio.push((base + pos, clip.clone()));
+                pos = end;
             }
             let offsets = enc.get_offsets();
             if i == 0 && extract {

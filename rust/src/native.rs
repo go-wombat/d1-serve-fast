@@ -1,4 +1,6 @@
 //! Packed d1-2B text inference. One stream owns the shared workspace.
+mod audio;
+pub use audio::Clip;
 mod input;
 mod vision;
 use crate::{gpu, projections};
@@ -257,7 +259,7 @@ impl Drop for Nvfp4 {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct GraphKey {
     rows: i32,
-    has_images: bool,
+    has_media: bool,
     suffix_start: i32,
 }
 
@@ -267,6 +269,7 @@ pub struct Engine {
     graphs: HashMap<GraphKey, P>,
     path: CString,
     vision: Option<vision::Vision>,
+    audio: Option<audio::Audio>,
     table: Device,
     norm: Device,
     layers: Vec<Block>,
@@ -292,6 +295,7 @@ impl Drop for Engine {
                 cudaGraphExecDestroy(g);
             }
             drop(self.vision.take());
+            drop(self.audio.take());
             if !self.blas.is_null() {
                 blas_close(self.blas);
             }
@@ -384,6 +388,7 @@ impl Engine {
             graphs: HashMap::new(),
             path,
             vision: None,
+            audio: None,
             layers,
             table: f.tensor("embed_tokens", &[VOCAB as usize, 2048]),
             norm: f.tensor("embedding_norm", &[2048]),
@@ -484,7 +489,7 @@ impl Engine {
         let s = self.stream;
         let (h, tmp, wide, q) = (self.h.0, self.tmp.0, self.wide.0, self.q.0);
         let bf16 = self.precision == Precision::Bf16;
-        if !key.has_images {
+        if !key.has_media {
             text_embed(rows, self.ids.0, self.table.0, h, s);
         }
         for (i, l) in self.layers.iter().enumerate() {
@@ -602,8 +607,8 @@ impl Engine {
         start as i32
     }
 
-    fn embed_images(&mut self, rows: i32, seqs: &[&Sequence]) {
-        // Image graphs start after embedding so replay preserves projected rows.
+    fn embed_media(&mut self, rows: i32, seqs: &[&Sequence]) {
+        // Media graphs start after embedding so replay preserves projected rows.
         unsafe { text_embed(rows, self.ids.0, self.table.0, self.h.0, self.stream) };
         let mut base = 0;
         for seq in seqs {
@@ -612,6 +617,12 @@ impl Engine {
                     vision::Vision::load(&self.path, self.stream, picture.tokens() * 4)
                 });
                 unsafe { tower.encode(picture, self.h.0.byte_add((base + row) * HIDDEN_BYTES)) };
+            }
+            for (row, clip) in &seq.audio {
+                let encoder = self.audio.get_or_insert_with(|| {
+                    audio::Audio::load(&self.path, self.stream, clip.frames)
+                });
+                unsafe { encoder.encode(clip, self.h.0.byte_add((base + row) * HIDDEN_BYTES)) };
             }
             base += seq.tokens.len();
         }
@@ -622,7 +633,9 @@ impl Engine {
         self.reserve(rows);
         let key = GraphKey {
             rows: rows as i32,
-            has_images: seqs.iter().any(|s| !s.pictures.is_empty()),
+            has_media: seqs
+                .iter()
+                .any(|s| !s.pictures.is_empty() || !s.audio.is_empty()),
             suffix_start: self.suffix_start(rows, seqs),
         };
         let graph = self.graph(key);
@@ -637,8 +650,8 @@ impl Engine {
                 self.stream,
             ));
         }
-        if key.has_images {
-            self.embed_images(key.rows, seqs);
+        if key.has_media {
+            self.embed_media(key.rows, seqs);
         }
         unsafe {
             check(cudaGraphLaunch(graph, self.stream));

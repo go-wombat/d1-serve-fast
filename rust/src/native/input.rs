@@ -1,5 +1,5 @@
 //! Host-side layout shared with the embedding, attention and readout kernels.
-use super::{Picture, MAX, MAX_LOGITS};
+use super::{Clip, Picture, MAX, MAX_LOGITS};
 
 pub(super) const VOCAB: u32 = 128_000;
 
@@ -7,6 +7,7 @@ pub(super) const VOCAB: u32 = 128_000;
 /// a hidden row and either a vocabulary ID or a complemented local state row.
 #[derive(Default)]
 pub struct Sequence {
+    pub audio: Vec<(usize, std::sync::Arc<Clip>)>,
     pub pictures: Vec<(usize, std::sync::Arc<Picture>)>,
     pub tokens: Vec<[u32; 2]>,
     pub reads: Vec<[u32; 2]>,

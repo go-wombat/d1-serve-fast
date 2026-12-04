@@ -111,17 +111,17 @@ Changes made for the Orin:
 
 A frame is GPU-bound: three quarters of it are matrix products at about 60% of the Orin's tensor-core peak.
 
-`D1_VISION_INT8=1` quantizes the vision tower's projections to INT8 as well (off by default):
+`D1_VISION_INT8` quantizes the vision tower's projections to INT8 as well (off by default): `gateup,down` its MLP, `1` all of them.
 
-| Box question | BF16 vision | `D1_VISION_INT8=1` |
-|---|---:|---:|
-| 640×512 frame | 132 ms | **113 ms** |
-| 960×576 frame | 217 ms | **189 ms** |
-| 1280×720 frame | 358 ms | **314 ms** |
-| 384×384 crop | 69 ms | **60 ms** |
-| Presence answers differing from stock, of 142 | 1 | 3 |
-| IoU with stock, crops / frames | 0.970 / 0.978 | 0.971 / 0.980 |
-| Memory | 2.7 GB | **2.57 GB** |
+| Box question | BF16 vision | `D1_VISION_INT8=gateup,down` | `D1_VISION_INT8=1` |
+|---|---:|---:|---:|
+| 640×512 frame | 132 ms | **118 ms** | **113 ms** |
+| 960×576 frame | 217 ms | **195 ms** | **189 ms** |
+| 1280×720 frame | 358 ms | **325 ms** | **314 ms** |
+| 384×384 crop | 69 ms | **62 ms** | **60 ms** |
+| Presence answers differing from stock, of 142 | 1 | 1 | 3 |
+| IoU with stock, crops / frames | 0.970 / 0.978 | 0.969 / 0.976 | 0.971 / 0.980 |
+| Memory | 2.68 GB | **2.58 GB** | **2.54 GB** |
 
 Loading takes about 46 s, reading the checkpoint from the SD card.
 

@@ -5,7 +5,7 @@ use crate::{gpu, projections};
 use gpu::Precision;
 use gpu::{cudaMalloc, cudaMemcpyAsync, cudaStreamSynchronize};
 pub use input::Sequence;
-use input::{Input, VOCAB};
+use input::VOCAB;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -257,7 +257,7 @@ impl Drop for Nvfp4 {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct GraphKey {
     rows: i32,
-    embed_tokens: bool,
+    has_images: bool,
     suffix_start: i32,
 }
 
@@ -423,9 +423,24 @@ impl Engine {
         }
     }
 
-    unsafe fn project(&self, m: i32, w: &Matrix, out: P) {
+    unsafe fn project(&self, m: i32, w: &Matrix, out: P, fp4: Option<&Nvfp4>) {
         let (q, sc, s) = (self.q.0, self.scale.0, self.stream);
-        if self.precision == Precision::Bf16 {
+        if let Some(fp4) = fp4 {
+            check(project4(
+                fp4.handle,
+                m,
+                w.n,
+                w.k,
+                q,
+                sc,
+                w.data.0,
+                out,
+                fp4.packed.0,
+                self.scratch.0,
+                Nvfp4::WORK,
+                s,
+            ));
+        } else if self.precision == Precision::Bf16 {
             check(blas_mm(
                 self.blas, m, w.n, w.k, q, w.data.0, out, w.n, false,
             ));
@@ -463,35 +478,13 @@ impl Engine {
         }
     }
 
-    unsafe fn project_mlp(&self, m: i32, w: &Matrix, out: P) {
-        let (q, sc, s) = (self.q.0, self.scale.0, self.stream);
-        if let Some(fp4) = &self.nvfp4 {
-            check(project4(
-                fp4.handle,
-                m,
-                w.n,
-                w.k,
-                q,
-                sc,
-                w.data.0,
-                out,
-                fp4.packed.0,
-                self.scratch.0,
-                Nvfp4::WORK,
-                s,
-            ));
-        } else {
-            self.project(m, w, out);
-        }
-    }
-
     unsafe fn forward(&self, key: GraphKey) {
         let rows = key.rows;
         let start = key.suffix_start;
         let s = self.stream;
         let (h, tmp, wide, q) = (self.h.0, self.tmp.0, self.wide.0, self.q.0);
         let bf16 = self.precision == Precision::Bf16;
-        if key.embed_tokens {
+        if !key.has_images {
             text_embed(rows, self.ids.0, self.table.0, h, s);
         }
         for (i, l) in self.layers.iter().enumerate() {
@@ -504,7 +497,7 @@ impl Engine {
                 h.byte_add(input_start as usize * HIDDEN_BYTES),
                 l.norms[0].0,
             );
-            self.project(input_rows, &l.input, wide);
+            self.project(input_rows, &l.input, wide, None);
             let mixed = if bf16 { q } else { tmp };
             match &l.mix {
                 Mixer::Conv(w) => {
@@ -527,12 +520,12 @@ impl Engine {
             if !bf16 {
                 self.convert(output_rows, tmp, null_mut());
             }
-            self.project(output_rows, &l.output, tmp);
+            self.project(output_rows, &l.output, tmp, None);
             text_residual(output_rows, output_h, tmp, l.norms[1].0, s);
             self.convert(output_rows, output_h, l.norms[2].0);
-            self.project_mlp(output_rows, &l.up, wide);
+            self.project(output_rows, &l.up, wide, self.nvfp4.as_ref());
             self.gate(output_rows);
-            self.project_mlp(output_rows, &l.down, tmp);
+            self.project(output_rows, &l.down, tmp, self.nvfp4.as_ref());
             text_residual(output_rows, output_h, tmp, l.norms[3].0, s);
         }
         text_readout(
@@ -545,17 +538,18 @@ impl Engine {
             s,
         );
     }
-    unsafe fn graph(&mut self, key: GraphKey) -> P {
+    fn graph(&mut self, key: GraphKey) -> P {
         if let Some(&exec) = self.graphs.get(&key) {
             return exec;
         }
-        let s = self.stream;
-        check(cudaStreamBeginCapture(s, 0));
-        self.forward(key);
         let (mut graph, mut exec) = (null_mut(), null_mut());
-        check(cudaStreamEndCapture(s, &mut graph));
-        check(cudaGraphInstantiate(&mut exec, graph, 0));
-        check(cudaGraphDestroy(graph));
+        unsafe {
+            check(cudaStreamBeginCapture(self.stream, 0));
+            self.forward(key);
+            check(cudaStreamEndCapture(self.stream, &mut graph));
+            check(cudaGraphInstantiate(&mut exec, graph, 0));
+            check(cudaGraphDestroy(graph));
+        }
         self.graphs.insert(key, exec);
         exec
     }
@@ -608,48 +602,50 @@ impl Engine {
         start as i32
     }
 
-    unsafe fn embed_images(&mut self, rows: i32, seqs: &[&Sequence]) {
+    fn embed_images(&mut self, rows: i32, seqs: &[&Sequence]) {
         // Image graphs start after embedding so replay preserves projected rows.
-        text_embed(rows, self.ids.0, self.table.0, self.h.0, self.stream);
+        unsafe { text_embed(rows, self.ids.0, self.table.0, self.h.0, self.stream) };
         let mut base = 0;
         for seq in seqs {
             for (row, picture) in &seq.pictures {
                 let tower = self.vision.get_or_insert_with(|| {
                     vision::Vision::load(&self.path, self.stream, picture.tokens() * 4)
                 });
-                tower.encode(picture, self.h.0.byte_add((base + row) * HIDDEN_BYTES));
+                unsafe { tower.encode(picture, self.h.0.byte_add((base + row) * HIDDEN_BYTES)) };
             }
             base += seq.tokens.len();
         }
     }
 
     pub fn logits(&mut self, seqs: &[&Sequence]) -> Vec<f32> {
-        let input = Input::pack(seqs);
-        self.reserve(input.rows);
+        let (rows, read_count, input) = input::pack(seqs);
+        self.reserve(rows);
         let key = GraphKey {
-            rows: input.rows as i32,
-            embed_tokens: !input.has_images,
-            suffix_start: self.suffix_start(input.rows, seqs),
+            rows: rows as i32,
+            has_images: seqs.iter().any(|s| !s.pictures.is_empty()),
+            suffix_start: self.suffix_start(rows, seqs),
         };
-        let mut logits = vec![0f32; input.reads];
-        // Keep both host buffers alive until the stream finishes the copies.
+        let graph = self.graph(key);
+        let mut logits = vec![0f32; read_count];
+        // Both host buffers live until the stream finishes the copies.
         unsafe {
             check(cudaMemcpyAsync(
                 self.ids.0,
-                input.words.as_ptr().cast(),
-                std::mem::size_of_val(input.words.as_slice()),
+                input.as_ptr().cast(),
+                input.len() * size_of::<u32>(),
                 1,
                 self.stream,
             ));
-            let graph = self.graph(key);
-            if input.has_images {
-                self.embed_images(key.rows, seqs);
-            }
+        }
+        if key.has_images {
+            self.embed_images(key.rows, seqs);
+        }
+        unsafe {
             check(cudaGraphLaunch(graph, self.stream));
             check(cudaMemcpyAsync(
                 logits.as_mut_ptr().cast(),
                 self.logits.0,
-                std::mem::size_of_val(logits.as_slice()),
+                logits.len() * size_of::<f32>(),
                 2,
                 self.stream,
             ));

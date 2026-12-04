@@ -138,9 +138,7 @@ impl File {
     fn matrix(&self, prefix: &str, names: &[&str], n: i32, k: i32, precision: Precision) -> Matrix {
         let keys: Vec<_> = names
             .iter()
-            .map(|name| {
-                CString::new(format!("model.language_model.{prefix}.{name}.weight")).unwrap()
-            })
+            .map(|name| CString::new(format!("{prefix}.{name}.weight")).unwrap())
             .collect();
         let names: Vec<_> = keys.iter().map(|s| s.as_ptr()).collect();
         let p = unsafe {
@@ -182,7 +180,15 @@ impl Block {
     fn load(f: &File, i: usize, kind: &str, precision: Precision, nvfp4: bool) -> Self {
         let prefix = format!("layers.{i}");
         let weight = |name: &str, shape: &[usize]| f.tensor(&format!("{prefix}.{name}"), shape);
-        let mat = |names: &[&str], n, k| f.matrix(&prefix, names, n, k, precision);
+        let mat = |names: &[&str], n, k| {
+            f.matrix(
+                &format!("model.language_model.{prefix}"),
+                names,
+                n,
+                k,
+                precision,
+            )
+        };
         let mlp = |names: &[&str], n, k| {
             if nvfp4 {
                 f.mlp4(&prefix, names, n, k)
@@ -306,6 +312,9 @@ impl Drop for Engine {
     }
 }
 impl Engine {
+    pub fn vision_int8(&self) -> bool {
+        self.sm == 120 && self.precision != Precision::Bf16
+    }
     pub fn precision(&self) -> &'static str {
         match self.precision {
             Precision::Bf16 => "BF16",
@@ -624,8 +633,9 @@ impl Engine {
         let mut base = 0;
         for seq in seqs {
             for (row, picture) in &seq.pictures {
+                let int8 = self.vision_int8();
                 let tower = self.vision.get_or_insert_with(|| {
-                    vision::Vision::load(&self.path, self.stream, picture.tokens() * 4)
+                    vision::Vision::load(&self.path, self.stream, picture.tokens() * 4, int8)
                 });
                 unsafe { tower.encode(picture, self.h.0.byte_add((base + row) * HIDDEN_BYTES)) };
             }

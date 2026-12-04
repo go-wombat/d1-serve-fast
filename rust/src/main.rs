@@ -98,6 +98,7 @@ fn serve(
                         "audio_formats": if prompt.omni {vec!["wav","mp3","ogg","flac","mp4"]} else {vec![]},
                         "video_formats": if prompt.omni {vec!["mp4"]} else {vec![]},
                         "precision": engine.precision(),
+                        "vision_projection_precision": if engine.vision_int8() {"INT8"} else {"BF16"},
                         "engine": "rust",
                         "sm": engine.sm,
                         "max_tokens": MAX,

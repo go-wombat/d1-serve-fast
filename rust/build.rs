@@ -11,14 +11,15 @@ fn main() {
     println!("cargo:rerun-if-changed=swiglu.cu");
     let mut sources = vec!["projections.cu"];
     if env::var_os("CARGO_FEATURE_NATIVE").is_some() {
-        sources.extend(["text.cu", "nvfp4.cu"]);
+        sources.extend(["text.cu", "nvfp4.cu", "vision_int8.cu"]);
         println!("cargo:rerun-if-changed=nvfp4.cu");
         println!("cargo:rerun-if-changed=vision.cu");
+        println!("cargo:rerun-if-changed=vision_int8.cu");
         println!("cargo:rerun-if-changed=audio.cu");
     }
     for source in sources {
         let obj = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{source}.o"));
-        // Only the CUTLASS FP8 and optional NVFP4 units require SM120a.
+        // Portable kernels cover SM80+. The desktop CUTLASS paths run on SM120.
         let mut nvcc = Command::new("nvcc");
         if source == "text.cu" {
             for sm in ["80", "89", "90", "100", "120"] {

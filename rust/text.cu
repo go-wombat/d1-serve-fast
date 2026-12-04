@@ -1,5 +1,4 @@
 #include <math.h>
-#include <mma.h>
 // Input layout: readout count, (token, sequence start, end, question) per row,
 // then (answer row, vocabulary id) per logit. Question zero is shared state.
 #include <cuda_bf16.h>

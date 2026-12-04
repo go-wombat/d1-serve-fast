@@ -1,8 +1,11 @@
 //! Packed d1-2B text inference. One stream owns the shared workspace.
+mod input;
 mod vision;
 use crate::{gpu, projections};
 use gpu::Precision;
 use gpu::{cudaMalloc, cudaMemcpyAsync, cudaStreamSynchronize};
+pub use input::Sequence;
+use input::{Input, VOCAB};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -16,6 +19,8 @@ type P = *mut c_void;
 const INT8_WORK: usize = 256 * 15360 * 4;
 pub const MAX: usize = 8192;
 pub const MAX_LOGITS: usize = 262144;
+const HIDDEN_BYTES: usize = 2048 * size_of::<u16>();
+
 extern "C" {
     fn blas_open(handle: *mut P, s: P) -> i32;
     fn blas_close(handle: P);
@@ -248,10 +253,18 @@ impl Drop for Nvfp4 {
     }
 }
 
+// Each field changes the kernels or buffer offsets recorded during capture.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct GraphKey {
+    rows: i32,
+    embed_tokens: bool,
+    suffix_start: i32,
+}
+
 // Every captured graph refers to these same allocations. Requests run serially.
 pub struct Engine {
     stream: P,
-    graphs: HashMap<(i32, bool, i32), P>,
+    graphs: HashMap<GraphKey, P>,
     path: CString,
     vision: Option<vision::Vision>,
     table: Device,
@@ -372,13 +385,13 @@ impl Engine {
             path,
             vision: None,
             layers,
-            table: f.tensor("embed_tokens", &[128000, 2048]),
+            table: f.tensor("embed_tokens", &[VOCAB as usize, 2048]),
             norm: f.tensor("embedding_norm", &[2048]),
-            ids: Device::new(4 * (1 + 4 * MAX + 2 * MAX_LOGITS)),
+            ids: Device::new(size_of::<u32>() * input::words(MAX, MAX_LOGITS)),
             capacity: 512,
-            h: Device::new(512 * 2048 * 2),
+            h: Device::new(512 * HIDDEN_BYTES),
             wide: Device::new(512 * 15360 * 2),
-            tmp: Device::new(512 * 2048 * 2),
+            tmp: Device::new(512 * HIDDEN_BYTES),
             q: Device::new(512 * 7680 * if precision == Precision::Bf16 { 2 } else { 1 }),
             scale: Device::new(512 * 4),
             scratch: Device::new(if nvfp4 {
@@ -392,25 +405,31 @@ impl Engine {
             logits: Device::new(MAX_LOGITS * 4),
         }
     }
-    unsafe fn forward(&self, m: i32, embed: bool, start: i32) {
-        let s = self.stream;
-        let (h, tmp, wide, q, sc) = (self.h.0, self.tmp.0, self.wide.0, self.q.0, self.scale.0);
-        let bf16 = self.precision == Precision::Bf16;
-        let convert = |m, x: P, gain: P| {
-            if bf16 {
-                text_rms_bf16(m, x, gain, q, s);
-            } else if self.precision == Precision::Int8 {
-                text_int8(m, x, gain, false, q, sc, s);
-            } else {
-                check(projections::quantize_rows(m, x, gain, 1e-5, q, sc, s));
-            }
-        };
-        let mm = |m, w: &Matrix, out| {
-            if bf16 {
-                return check(blas_mm(
-                    self.blas, m, w.n, w.k, q, w.data.0, out, w.n, false,
-                ));
-            }
+    unsafe fn convert(&self, rows: i32, x: P, gain: P) {
+        let (q, sc, s) = (self.q.0, self.scale.0, self.stream);
+        match self.precision {
+            Precision::Bf16 => text_rms_bf16(rows, x, gain, q, s),
+            Precision::Int8 => text_int8(rows, x, gain, false, q, sc, s),
+            Precision::Fp8 => check(projections::quantize_rows(rows, x, gain, 1e-5, q, sc, s)),
+        }
+    }
+
+    unsafe fn gate(&self, rows: i32) {
+        let (wide, q, sc, s) = (self.wide.0, self.q.0, self.scale.0, self.stream);
+        match self.precision {
+            Precision::Bf16 => text_gate_bf16(rows, wide, q, s),
+            Precision::Int8 => text_int8(rows, wide, null_mut(), true, q, sc, s),
+            Precision::Fp8 => text_swiglu(rows, wide, q, sc, s),
+        }
+    }
+
+    unsafe fn project(&self, m: i32, w: &Matrix, out: P) {
+        let (q, sc, s) = (self.q.0, self.scale.0, self.stream);
+        if self.precision == Precision::Bf16 {
+            check(blas_mm(
+                self.blas, m, w.n, w.k, q, w.data.0, out, w.n, false,
+            ));
+        } else {
             let scales = w.data.0.add((w.n * w.k) as usize);
             if self.precision == Precision::Int8 {
                 return check(project_int8(
@@ -441,42 +460,58 @@ impl Engine {
                 1 << 20,
                 s,
             ));
-        };
-        let mlp = |m, w: &Matrix, out| {
-            if let Some(fp4) = &self.nvfp4 {
-                check(project4(
-                    fp4.handle,
-                    m,
-                    w.n,
-                    w.k,
-                    q,
-                    sc,
-                    w.data.0,
-                    out,
-                    fp4.packed.0,
-                    self.scratch.0,
-                    Nvfp4::WORK,
-                    s,
-                ));
-            } else {
-                mm(m, w, out);
-            }
-        };
-        if embed {
-            text_embed(m, self.ids.0, self.table.0, h, s);
+        }
+    }
+
+    unsafe fn project_mlp(&self, m: i32, w: &Matrix, out: P) {
+        let (q, sc, s) = (self.q.0, self.scale.0, self.stream);
+        if let Some(fp4) = &self.nvfp4 {
+            check(project4(
+                fp4.handle,
+                m,
+                w.n,
+                w.k,
+                q,
+                sc,
+                w.data.0,
+                out,
+                fp4.packed.0,
+                self.scratch.0,
+                Nvfp4::WORK,
+                s,
+            ));
+        } else {
+            self.project(m, w, out);
+        }
+    }
+
+    unsafe fn forward(&self, key: GraphKey) {
+        let rows = key.rows;
+        let start = key.suffix_start;
+        let s = self.stream;
+        let (h, tmp, wide, q) = (self.h.0, self.tmp.0, self.wide.0, self.q.0);
+        let bf16 = self.precision == Precision::Bf16;
+        if key.embed_tokens {
+            text_embed(rows, self.ids.0, self.table.0, h, s);
         }
         for (i, l) in self.layers.iter().enumerate() {
             // The penultimate attention still needs every key and value.
             let input_start = if i + 1 == self.layers.len() { start } else { 0 };
             let output_start = if i + 2 >= self.layers.len() { start } else { 0 };
-            let rows = m - input_start;
-            convert(rows, h.byte_add(input_start as usize * 4096), l.norms[0].0);
-            mm(rows, &l.input, wide);
+            let input_rows = rows - input_start;
+            self.convert(
+                input_rows,
+                h.byte_add(input_start as usize * HIDDEN_BYTES),
+                l.norms[0].0,
+            );
+            self.project(input_rows, &l.input, wide);
             let mixed = if bf16 { q } else { tmp };
             match &l.mix {
-                Mixer::Conv(w) => text_conv(rows, wide, w.0, self.ids.0, input_start, mixed, s),
+                Mixer::Conv(w) => {
+                    text_conv(input_rows, wide, w.0, self.ids.0, input_start, mixed, s)
+                }
                 Mixer::Attention { q, k, sliding } => text_attention(
-                    rows,
+                    input_rows,
                     wide,
                     q.0,
                     k.0,
@@ -487,27 +522,21 @@ impl Engine {
                     s,
                 ),
             }
-            let m = m - output_start;
-            let h = h.byte_add(output_start as usize * 4096);
+            let output_rows = rows - output_start;
+            let output_h = h.byte_add(output_start as usize * HIDDEN_BYTES);
             if !bf16 {
-                convert(m, tmp, null_mut());
+                self.convert(output_rows, tmp, null_mut());
             }
-            mm(m, &l.output, tmp);
-            text_residual(m, h, tmp, l.norms[1].0, s);
-            convert(m, h, l.norms[2].0);
-            mlp(m, &l.up, wide);
-            if bf16 {
-                text_gate_bf16(m, wide, q, s);
-            } else if self.precision == Precision::Int8 {
-                text_int8(m, wide, null_mut(), true, q, sc, s);
-            } else {
-                text_swiglu(m, wide, q, sc, s);
-            }
-            mlp(m, &l.down, tmp);
-            text_residual(m, h, tmp, l.norms[3].0, s);
+            self.project(output_rows, &l.output, tmp);
+            text_residual(output_rows, output_h, tmp, l.norms[1].0, s);
+            self.convert(output_rows, output_h, l.norms[2].0);
+            self.project_mlp(output_rows, &l.up, wide);
+            self.gate(output_rows);
+            self.project_mlp(output_rows, &l.down, tmp);
+            text_residual(output_rows, output_h, tmp, l.norms[3].0, s);
         }
         text_readout(
-            m,
+            rows,
             h,
             self.norm.0,
             self.table.0,
@@ -516,14 +545,18 @@ impl Engine {
             s,
         );
     }
-    unsafe fn capture(&self, m: i32, embed: bool, start: i32) -> P {
+    unsafe fn graph(&mut self, key: GraphKey) -> P {
+        if let Some(&exec) = self.graphs.get(&key) {
+            return exec;
+        }
         let s = self.stream;
         check(cudaStreamBeginCapture(s, 0));
-        self.forward(m, embed, start);
+        self.forward(key);
         let (mut graph, mut exec) = (null_mut(), null_mut());
         check(cudaStreamEndCapture(s, &mut graph));
         check(cudaGraphInstantiate(&mut exec, graph, 0));
         check(cudaGraphDestroy(graph));
+        self.graphs.insert(key, exec);
         exec
     }
     fn reserve(&mut self, m: usize) {
@@ -537,8 +570,8 @@ impl Engine {
             }
         }
         let n = m.next_power_of_two();
-        self.h = Device::new(n * 2048 * 2);
-        self.tmp = Device::new(n * 2048 * 2);
+        self.h = Device::new(n * HIDDEN_BYTES);
+        self.tmp = Device::new(n * HIDDEN_BYTES);
         self.wide = Device::new(n * 15360 * 2);
         self.q = Device::new(
             n * 7680
@@ -551,101 +584,72 @@ impl Engine {
         self.scale = Device::new(n * 4);
         self.capacity = n;
     }
-    pub fn logits(&mut self, seqs: &[&Sequence]) -> Vec<f32> {
-        let len: usize = seqs.iter().map(|s| s.tokens.len()).sum();
-        let count: usize = seqs.iter().map(|s| s.reads.len()).sum();
-        assert!((1..=MAX).contains(&len) && (1..=MAX_LOGITS).contains(&count));
-        let m = if len < 512 {
-            (len.div_ceil(16) * 16).max(48)
-        } else {
-            len.div_ceil(128) * 128
+    fn suffix_start(&self, rows: usize, seqs: &[&Sequence]) -> i32 {
+        // Only the final attention + convolution pair can use this shortcut.
+        let [seq] = seqs else { return 0 };
+        let [.., attention, conv] = self.layers.as_slice() else {
+            return 0;
         };
-        self.reserve(m);
-        let mut input = Vec::with_capacity(1 + 4 * m + 2 * count);
-        input.push(count as u32);
-        let mut start = 0;
+        if !matches!(attention.mix, Mixer::Attention { .. }) || !matches!(conv.mix, Mixer::Conv(_))
+        {
+            return 0;
+        }
+        // Keep one padding bucket plus room for the six preceding convolution
+        // inputs. Span pointers can reference any hidden row and need a full pass.
+        let suffix = if rows < 512 { 32 } else { 144 };
+        let start = rows.saturating_sub(suffix);
+        if seq
+            .reads
+            .iter()
+            .any(|&[row, id]| id >= VOCAB || (row as usize) < start + 6)
+        {
+            return 0;
+        }
+        start as i32
+    }
+
+    unsafe fn embed_images(&mut self, rows: i32, seqs: &[&Sequence]) {
+        // Image graphs start after embedding so replay preserves projected rows.
+        text_embed(rows, self.ids.0, self.table.0, self.h.0, self.stream);
+        let mut base = 0;
         for seq in seqs {
-            let end = start + seq.tokens.len() as u32;
-            for &[id, group] in &seq.tokens {
-                assert!(id < 128000);
-                input.extend([id, start, end, group]);
+            for (row, picture) in &seq.pictures {
+                let tower = self.vision.get_or_insert_with(|| {
+                    vision::Vision::load(&self.path, self.stream, picture.tokens() * 4)
+                });
+                tower.encode(picture, self.h.0.byte_add((base + row) * HIDDEN_BYTES));
             }
-            start = end;
+            base += seq.tokens.len();
         }
-        for _ in len..m {
-            input.extend([0, len as u32, m as u32, 0]);
-        }
-        start = 0;
-        for seq in seqs {
-            for &[row, id] in &seq.reads {
-                assert!((row as usize) < seq.tokens.len());
-                let target = if id < 128000 {
-                    id
-                } else {
-                    let local = !id;
-                    assert!((local as usize) < seq.tokens.len());
-                    !(start + local)
-                };
-                input.extend([start + row, target]);
-            }
-            start += seq.tokens.len() as u32;
-        }
-        let mut logits = vec![0f32; count];
-        let m = m as i32;
+    }
+
+    pub fn logits(&mut self, seqs: &[&Sequence]) -> Vec<f32> {
+        let input = Input::pack(seqs);
+        self.reserve(input.rows);
+        let key = GraphKey {
+            rows: input.rows as i32,
+            embed_tokens: !input.has_images,
+            suffix_start: self.suffix_start(input.rows, seqs),
+        };
+        let mut logits = vec![0f32; input.reads];
+        // Keep both host buffers alive until the stream finishes the copies.
         unsafe {
             check(cudaMemcpyAsync(
                 self.ids.0,
-                input.as_ptr().cast(),
-                4 * input.len(),
+                input.words.as_ptr().cast(),
+                std::mem::size_of_val(input.words.as_slice()),
                 1,
                 self.stream,
             ));
-            // Text-only graphs retain their fused launch path. Image graphs start
-            // after embedding so replay cannot overwrite projected image rows.
-            let embed = seqs.iter().all(|s| s.pictures.is_empty());
-            // Keep six predecessors for the final seven-tap convolution.
-            // Fixed suffix sizes share graphs across all padding lengths.
-            // Span pointers can read arbitrary hidden rows and need the full pass.
-            let suffix = if m < 512 { 32 } else { 144 };
-            let start = if m > suffix
-                && seqs.len() == 1
-                && matches!(self.layers.last().unwrap().mix, Mixer::Conv(_))
-                && matches!(
-                    self.layers[self.layers.len() - 2].mix,
-                    Mixer::Attention { .. }
-                )
-                && seqs[0]
-                    .reads
-                    .iter()
-                    .all(|&[row, id]| id < 128000 && row >= (m - suffix + 6) as u32)
-            {
-                m - suffix
-            } else {
-                0
-            };
-            let key = (m, embed, start);
-            if !self.graphs.contains_key(&key) {
-                let g = self.capture(m, embed, start);
-                self.graphs.insert(key, g);
+            let graph = self.graph(key);
+            if input.has_images {
+                self.embed_images(key.rows, seqs);
             }
-            if !embed {
-                text_embed(m, self.ids.0, self.table.0, self.h.0, self.stream);
-                let mut base = 0;
-                for seq in seqs {
-                    for (row, picture) in &seq.pictures {
-                        let tower = self.vision.get_or_insert_with(|| {
-                            vision::Vision::load(&self.path, self.stream, picture.tokens() * 4)
-                        });
-                        tower.encode(picture, self.h.0.byte_add((base + row) * 2048 * 2));
-                    }
-                    base += seq.tokens.len();
-                }
-            }
-            check(cudaGraphLaunch(self.graphs[&key], self.stream));
+            check(cudaGraphLaunch(graph, self.stream));
             check(cudaMemcpyAsync(
                 logits.as_mut_ptr().cast(),
                 self.logits.0,
-                4 * count,
+                std::mem::size_of_val(logits.as_slice()),
                 2,
                 self.stream,
             ));
@@ -653,13 +657,4 @@ impl Engine {
         }
         logits
     }
-}
-
-/// Tokens carry a question number (zero for shared state). Each read selects
-/// a hidden row and either a vocabulary ID or a complemented local state row.
-#[derive(Default)]
-pub struct Sequence {
-    pub pictures: Vec<(usize, std::sync::Arc<Picture>)>,
-    pub tokens: Vec<[u32; 2]>,
-    pub reads: Vec<[u32; 2]>,
 }

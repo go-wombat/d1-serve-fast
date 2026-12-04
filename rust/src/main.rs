@@ -13,6 +13,8 @@ use std::{
 };
 use tiny_http::{Header, Method, Response, Server};
 
+const MAX_BATCH: usize = 4;
+
 fn infer(engine: &mut Engine, prompt: &Prompt, requests: &[Request]) -> Vec<(Value, usize)> {
     let seqs: Vec<_> = requests
         .iter()
@@ -28,7 +30,7 @@ fn infer(engine: &mut Engine, prompt: &Prompt, requests: &[Request]) -> Vec<(Val
         for &(_, s) in &seqs[start..] {
             if tokens + s.tokens.len() > MAX
                 || reads + s.reads.len() > MAX_LOGITS
-                || packed.len() == 4
+                || packed.len() == MAX_BATCH
             {
                 break;
             }
@@ -39,11 +41,8 @@ fn infer(engine: &mut Engine, prompt: &Prompt, requests: &[Request]) -> Vec<(Val
         let logits = engine.logits(&packed);
         let mut offset = 0;
         let group = &seqs[start..start + packed.len()];
-        let clients = group
-            .iter()
-            .map(|(i, _)| i)
-            .collect::<std::collections::HashSet<_>>()
-            .len();
+        // Flattening preserves request order, so each client's sequences are contiguous.
+        let clients = group.chunk_by(|a, b| a.0 == b.0).count();
         for &(i, s) in group {
             let end = offset + s.reads.len();
             scores[i].extend_from_slice(&logits[offset..end]);
@@ -93,7 +92,18 @@ fn serve(
                 reply(
                     req,
                     200,
-                    json!({"status":"ok","model":"d1","precision":engine.precision(),"engine":"rust","sm":engine.sm,"max_tokens":MAX,"max_batch":4,"image_formats":["jpeg","png","webp"],"question_types":["noul","choice","score","text","number","date","box","boxes"],"max_boxes":boxes::LIMIT}),
+                    json!({
+                        "status": "ok",
+                        "model": "d1",
+                        "precision": engine.precision(),
+                        "engine": "rust",
+                        "sm": engine.sm,
+                        "max_tokens": MAX,
+                        "max_batch": MAX_BATCH,
+                        "image_formats": ["jpeg", "png", "webp"],
+                        "question_types": ["noul", "choice", "score", "text", "number", "date", "box", "boxes"],
+                        "max_boxes": boxes::LIMIT
+                    }),
                     None,
                 );
             } else if req.method() != &Method::Post
@@ -114,7 +124,7 @@ fn serve(
                     Err(e) => reply(req, 400, json!({"error":e}), None),
                 }
             }
-            if clients.len() == 4 {
+            if clients.len() == MAX_BATCH {
                 break;
             }
             next = if !clients.is_empty() && Instant::now() < deadline {

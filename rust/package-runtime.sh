@@ -10,7 +10,8 @@ chmod 1777 "$root/tmp"
 cp "$bin" "$root/usr/local/bin/"
 cp -L /lib64/ld-linux-x86-64.so.2 "$root/lib64/"
 ln -s usr/lib "$root/lib"
-ldd "$bin" > "$libs"
+cp "$(command -v ffmpeg)" "$(command -v ffprobe)" "$root/usr/local/bin/"
+ldd "$bin" "$root/usr/local/bin/ffmpeg" "$root/usr/local/bin/ffprobe" > "$libs"
 if grep 'not found' "$libs"; then exit 1; fi
 awk '$2 == "=>" {print $1, $3}' "$libs" | while read -r name path; do
     cp -L "$path" "$lib/$name"

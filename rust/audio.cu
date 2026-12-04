@@ -89,26 +89,30 @@ __global__ void rotate(B *x, const B *g, int heads) {
 // One warp per query head. Eight heads share four KV heads and see 32 causal positions.
 __global__ void attend(const B *q, const B *k, const B *v, B *out) {
     int t = blockIdx.x, h = blockIdx.y, lane = threadIdx.x, base = (t * 8 + h) * 96;
-    float score[32], peak = -INFINITY, den = 0;
+    // Keep one score per lane instead of a dynamically indexed array per thread.
+    float score = 0, peak = -INFINITY, den = 0;
     int count = min(t + 1, 32);
     for (int i = 0; i < count; i++) {
         int p = ((t - i) * 4 + h / 2) * 96;
         float dot = 0;
         for (int j = lane; j < 96; j += 32)
             dot += float(q[base + j]) * float(k[p + j]);
-        score[i] = warp_sum(dot) * 0.102062072616f;
-        peak = fmaxf(peak, score[i]);
+        float value = warp_sum(dot) * 0.102062072616f;
+        if (lane == i)
+            score = value;
+        peak = fmaxf(peak, value);
     }
+    score = expf(score - peak);
+    float acc[3] = {};
     for (int i = 0; i < count; i++) {
-        score[i] = expf(score[i] - peak);
-        den += score[i];
+        float weight = __shfl_sync(0xffffffff, score, i);
+        den += weight;
+        int p = ((t - i) * 4 + h / 2) * 96 + lane;
+        for (int j = 0; j < 3; j++)
+            acc[j] += weight * float(v[p + 32 * j]);
     }
-    for (int j = lane; j < 96; j += 32) {
-        float a = 0;
-        for (int i = 0; i < count; i++)
-            a += score[i] * float(v[((t - i) * 4 + h / 2) * 96 + j]);
-        out[base + j] = B(a / den);
-    }
+    for (int j = 0; j < 3; j++)
+        out[base + lane + 32 * j] = B(acc[j] / den);
 }
 __global__ void gate(B *x, const B *up) {
     int i = blockIdx.x * 256 + threadIdx.x;

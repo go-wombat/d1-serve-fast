@@ -1,7 +1,7 @@
 // d1-Omni's 16 kHz, uncentered 400-sample STFT and Slaney mel filters.
 use super::Clip;
+use crate::native::media;
 use crate::native::MAX;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rustfft::{num_complex::Complex32, FftPlanner};
 use serde_json::Value;
 use std::{f32::consts::PI, sync::OnceLock};
@@ -137,26 +137,20 @@ fn filters() -> Vec<Vec<(usize, f32)>> {
 
 impl Clip {
     pub fn decode(item: &Value) -> Result<Self, String> {
-        let (mime, data) = if let Some(url) = item.as_str() {
-            url.strip_prefix("data:")
-                .and_then(|s| s.split_once(";base64,"))
-                .ok_or("Expected a WAV data URL")?
-        } else {
-            (
-                item["content_type"].as_str().unwrap_or(""),
-                item["base64"].as_str().ok_or("Missing audio base64")?,
-            )
+        let (mime, bytes) = media::embedded(item)?;
+        let mut x = match mime {
+            "audio/wav" | "audio/x-wav" | "audio/wave" => {
+                let (samples, rate) = wav(&bytes)?;
+                resample(samples, rate)
+            }
+            _ => media::audio(mime, &bytes, FFT + (MAX * 8 - 1) * HOP)?,
         };
-        if !matches!(mime, "audio/wav" | "audio/x-wav" | "audio/wave") {
-            return Err("Expected audio/wav".into());
-        }
-        let (samples, rate) = wav(&STANDARD.decode(data).map_err(|e| e.to_string())?)?;
-        let mut x = resample(samples, rate);
         let frames = 1 + x.len().saturating_sub(FFT).div_ceil(HOP);
         x.resize(FFT + (frames - 1) * HOP, 0.);
         static FILTERS: OnceLock<Vec<Vec<(usize, f32)>>> = OnceLock::new();
         let filters = FILTERS.get_or_init(filters);
-        let fft = FftPlanner::new().plan_fft_forward(FFT);
+        static PLAN: OnceLock<std::sync::Arc<dyn rustfft::Fft<f32>>> = OnceLock::new();
+        let fft = PLAN.get_or_init(|| FftPlanner::new().plan_fft_forward(FFT));
         let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
         let window: [f32; FFT] =
             std::array::from_fn(|j| 0.5 - 0.5 * (2. * PI * j as f32 / FFT as f32).cos());

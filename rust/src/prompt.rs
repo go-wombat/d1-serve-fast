@@ -394,10 +394,34 @@ impl Prompt {
             prefix.push_str("<|vision_start|>");
             prefix.push_str(&"<|image|>".repeat(picture.tokens()));
             prefix.push_str("<|vision_end|>");
-            pictures.push(picture);
+            pictures.push((125030, picture));
+        }
+        let mut soundtracks = Vec::new();
+        if !v["videos"].is_null() {
+            let videos = v["videos"].as_array().ok_or("Expected a videos array")?;
+            if !self.omni && !videos.is_empty() {
+                return Err("Video requires d1-Omni-2B".into());
+            }
+            for video in videos {
+                if video["include_audio"] == true {
+                    soundtracks.push(video);
+                }
+                prefix.push_str("<|vision_start|>");
+                for (time, pair) in Picture::video(video)? {
+                    total += pair.tokens() + 2;
+                    if total > MAX {
+                        return Err("Videos exceed context size".into());
+                    }
+                    prefix.push_str(&format!("<{time:.1} seconds><|vision_start|>"));
+                    prefix.push_str(&"<|video|>".repeat(pair.tokens()));
+                    prefix.push_str("<|vision_end|>");
+                    pictures.push((125029, std::sync::Arc::new(pair)));
+                }
+                prefix.push_str("<|vision_end|>");
+            }
         }
         let mut clips = vec![];
-        for item in audio {
+        for item in soundtracks.into_iter().chain(audio) {
             let clip = self.clip(item)?;
             total += clip.tokens() + 2;
             if total > MAX {
@@ -502,14 +526,14 @@ impl Prompt {
             if first && !pictures.is_empty() {
                 let ids = enc.get_ids();
                 let mut pos = 0;
-                for picture in &pictures {
+                for (token, picture) in &pictures {
                     pos += ids[pos..]
                         .iter()
-                        .position(|&id| id == 125030)
-                        .ok_or("Missing image placeholder")?;
+                        .position(|&id| id == *token)
+                        .ok_or("Missing vision placeholder")?;
                     let end = pos + picture.tokens();
-                    if end > shared || ids[pos..end].iter().any(|&id| id != 125030) {
-                        return Err("Invalid image placeholder layout".into());
+                    if end > shared || ids[pos..end].iter().any(|&id| id != *token) {
+                        return Err("Invalid vision placeholder layout".into());
                     }
                     seq.pictures.push((pos, picture.clone()));
                     pos = end;

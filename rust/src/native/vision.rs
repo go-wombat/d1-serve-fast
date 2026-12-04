@@ -2,7 +2,7 @@
 use super::*;
 
 extern "C" {
-    fn vision_input(n: i32, w: i32, rgb: P, out: P, s: P);
+    fn vision_input(n: i32, w: i32, rgb: P, second: i32, out: P, s: P);
     fn vision_normalize(n: i32, x: P, g: P, b: P, out: P, s: P);
     fn vision_spatial(h: i32, w: i32, x: P, g: P, out: P, s: P);
     fn vision_attention(n: i32, w: i32, x: P, qg: P, kg: P, out: P, s: P);
@@ -16,34 +16,29 @@ pub struct Picture {
     w: i32,
 }
 impl Picture {
+    pub(super) fn pair(rgb: Vec<u8>, w: usize, h: usize) -> Self {
+        Self {
+            rgb,
+            w: (w / 16) as i32,
+            h: (h / 16) as i32,
+        }
+    }
     pub fn tokens(&self) -> usize {
         (self.h * self.w / 4) as usize
     }
     pub fn decode(item: &Value) -> Result<Self, String> {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
         use image::{
             imageops::{resize, FilterType::CatmullRom},
             DynamicImage, ImageDecoder, ImageFormat, ImageReader,
         };
-        let (mime, data) = if let Some(url) = item.as_str() {
-            url.strip_prefix("data:")
-                .and_then(|s| s.split_once(";base64,"))
-                .ok_or("Expected an embedded image data URL")?
-        } else {
-            (
-                item["content_type"]
-                    .as_str()
-                    .ok_or("Missing image content_type")?,
-                item["base64"].as_str().ok_or("Missing image base64")?,
-            )
-        };
+        let (mime, bytes) = media::embedded(item)?;
         let fmt = match mime {
             "image/jpeg" => ImageFormat::Jpeg,
             "image/png" => ImageFormat::Png,
             "image/webp" => ImageFormat::WebP,
             _ => return Err("Expected JPEG, PNG or WebP".into()),
         };
-        let bytes = STANDARD.decode(data).map_err(|e| e.to_string())?;
+
         let mut decoder = ImageReader::with_format(std::io::Cursor::new(&bytes), fmt)
             .into_decoder()
             .map_err(|e| e.to_string())?;
@@ -117,7 +112,7 @@ impl Workspace {
         let n = n.next_multiple_of(16);
         Self {
             capacity: n,
-            rgb: Device::new(n * 768),
+            rgb: Device::new(n * 1536),
             h: Device::new(n * 1024 * 2),
             x: Device::new(n * 1024 * 2),
             a: Device::new(n * 3072 * 2),
@@ -229,7 +224,18 @@ impl Vision {
             1,
             s,
         ));
-        vision_input(n, p.w, rgb, a, s);
+        vision_input(
+            n,
+            p.w,
+            rgb,
+            if p.rgb.len() == n as usize * 768 {
+                0
+            } else {
+                n * 768
+            },
+            a,
+            s,
+        );
         mm(n, 1024, 1536, a, &self.patch, h, 1024, false);
         vision_normalize(n, h, self.norm.0, null_mut(), h, s);
         for layer in &self.layers {

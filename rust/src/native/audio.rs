@@ -53,6 +53,7 @@ struct Layer {
     up: Device,
     down: Device,
 }
+const TILE: usize = 256;
 struct Workspace {
     frames: usize,
     mel: Device,
@@ -64,11 +65,12 @@ impl Workspace {
     fn new(frames: usize) -> Self {
         // Reuse the two largest downsampling buffers for the transformer and projector.
         let n = frames.div_ceil(8);
+        let front = frames.min((TILE + 2) * 8);
         Self {
             frames,
             mel: Device::new(frames * 128 * 2),
-            a: Device::new(frames.div_ceil(2) * 64 * 256 * 2),
-            b: Device::new(frames.div_ceil(4) * 32 * 256 * 2),
+            a: Device::new((front.div_ceil(2) * 64 * 256).max(n * 3584) * 2),
+            b: Device::new((front.div_ceil(4) * 32 * 256).max(n * 2048) * 2),
             h: Device::new(n * 768 * 2),
         }
     }
@@ -174,21 +176,37 @@ impl Audio {
             1,
             s,
         ));
-        let mut t = clip.frames as i32;
-        let mut bins = 128;
-        audio_down(t, bins, mel, self.conv[0].w.0, self.conv[0].b.0, a, s);
-        for i in 0..2 {
-            t = (t + 1) / 2;
-            bins /= 2;
-            let conv = &self.conv[i + 1];
-            audio_down(t, bins, a, conv.w.0, conv.b.0, b, s);
-            let rows = ((t + 1) / 2) * (bins / 2);
-            mm(rows, 256, 256, b, &self.linear[i].w, a, false);
-            audio_bias(rows, 256, a, self.linear[i].b.0, 1, s);
+        // Three stride-two convolutions see seven frames on either side.
+        // Include one neighboring token on each side and discard its output.
+        for start in (0..clip.tokens()).step_by(TILE) {
+            let end = (start + TILE).min(clip.tokens());
+            let left = start.saturating_sub(1);
+            let mut t = (((end + 1) * 8).min(clip.frames) - left * 8) as i32;
+            let mel = mel.byte_add(left * 8 * 128 * 2);
+            let mut bins = 128;
+            audio_down(t, bins, mel, self.conv[0].w.0, self.conv[0].b.0, a, s);
+            for i in 0..2 {
+                t = (t + 1) / 2;
+                bins /= 2;
+                let conv = &self.conv[i + 1];
+                audio_down(t, bins, a, conv.w.0, conv.b.0, b, s);
+                let rows = ((t + 1) / 2) * (bins / 2);
+                mm(rows, 256, 256, b, &self.linear[i].w, a, false);
+                audio_bias(rows, 256, a, self.linear[i].b.0, 1, s);
+            }
+            let count = (end - start) as i32;
+            audio_flatten(count, a.byte_add((start - left) * 4096 * 2), b, s);
+            mm(
+                count,
+                768,
+                4096,
+                b,
+                &self.flatten.w,
+                h.byte_add(start * 768 * 2),
+                false,
+            );
         }
         let n = clip.tokens() as i32;
-        audio_flatten(n, a, b, s);
-        mm(n, 768, 4096, b, &self.flatten.w, h, false);
         audio_bias(n, 768, h, self.flatten.b.0, 0, s);
         for l in &self.layers {
             audio_norm(n, h, l.norm.0, null_mut(), b, s);

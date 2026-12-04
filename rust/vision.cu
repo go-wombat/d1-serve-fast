@@ -4,13 +4,15 @@
 __device__ int patch_row(int y, int x, int w) {
     return ((y / 2) * (w / 2) + x / 2) * 4 + 2 * (y % 2) + x % 2;
 }
-__global__ void patchify(const unsigned char *rgb, B *out, int w) {
+__global__ void patchify(const unsigned char *rgb, B *out, int w, int second) {
     int r = blockIdx.x, i = threadIdx.x;
     int y = (r / 4 / (w / 2) * 2 + r / 2 % 2) * 16 + i / 16;
     int x = (r / 4 % (w / 2) * 2 + r % 2) * 16 + i % 16;
     for (int c = 0; c < 3; c++) {
-        B v = B((float(rgb[(y * w * 16 + x) * 3 + c]) - 127.5f) / 127.5f);
-        out[r * 1536 + c * 512 + i] = out[r * 1536 + c * 512 + 256 + i] = v;
+        int pixel = (y * w * 16 + x) * 3 + c;
+        int dst = r * 1536 + c * 512 + i;
+        out[dst] = B((float(rgb[pixel]) - 127.5f) / 127.5f);
+        out[dst + 256] = B((float(rgb[pixel + second]) - 127.5f) / 127.5f);
     }
 }
 __global__ void vision_norm(const B *x, const B *gain, const B *bias, B *out) {
@@ -85,8 +87,8 @@ int blas_mm(cublasHandle_t handle, int m, int n, int k, const B *x, const B *w, 
                         CUDA_R_16BF, k, &beta, out, CUDA_R_16BF, stride, CUBLAS_COMPUTE_32F,
                         CUBLAS_GEMM_DEFAULT);
 }
-void vision_input(int n, int w, const unsigned char *rgb, B *out, cudaStream_t s) {
-    patchify<<<n, 256, 0, s>>>(rgb, out, w);
+void vision_input(int n, int w, const unsigned char *rgb, int second, B *out, cudaStream_t s) {
+    patchify<<<n, 256, 0, s>>>(rgb, out, w, second);
 }
 void vision_normalize(int n, const B *x, const B *g, const B *b, B *out, cudaStream_t s) {
     vision_norm<<<n, 256, 0, s>>>(x, g, b, out);

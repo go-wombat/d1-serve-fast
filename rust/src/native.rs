@@ -2,6 +2,7 @@
 mod audio;
 pub use audio::Clip;
 mod input;
+mod media;
 mod vision;
 use crate::{gpu, projections};
 use gpu::Precision;
@@ -19,7 +20,8 @@ use std::{
 pub use vision::Picture;
 type P = *mut c_void;
 const INT8_WORK: usize = 256 * 15360 * 4;
-pub const MAX: usize = 8192;
+pub const MAX: usize = 128_000;
+const MLP_ROWS: usize = 8192;
 pub const MAX_LOGITS: usize = 262144;
 const HIDDEN_BYTES: usize = 2048 * size_of::<u16>();
 
@@ -240,10 +242,10 @@ impl Nvfp4 {
     fn new() -> Self {
         let mut handle = null_mut();
         unsafe { check(cublasLtCreate(&mut handle)) };
-        // The largest MLP input is 7680 wide. MAX is a multiple of the 128-row scale tile.
+        // The largest MLP input is 7680 wide. MLP_ROWS is a multiple of the 128-row scale tile.
         Self {
             handle,
-            packed: Device::new(MAX * 7680 * 9 / 16),
+            packed: Device::new(MLP_ROWS * 7680 * 9 / 16),
         }
     }
 }
@@ -527,11 +529,16 @@ impl Engine {
             }
             self.project(output_rows, &l.output, tmp, None);
             text_residual(output_rows, output_h, tmp, l.norms[1].0, s);
-            self.convert(output_rows, output_h, l.norms[2].0);
-            self.project(output_rows, &l.up, wide, self.nvfp4.as_ref());
-            self.gate(output_rows);
-            self.project(output_rows, &l.down, tmp, self.nvfp4.as_ref());
-            text_residual(output_rows, output_h, tmp, l.norms[3].0, s);
+            // Only the mixer needs all rows at once. Reuse its scratch for each MLP tile.
+            for offset in (0..output_rows as usize).step_by(MLP_ROWS) {
+                let n = MLP_ROWS.min(output_rows as usize - offset) as i32;
+                let dst = output_h.byte_add(offset * HIDDEN_BYTES);
+                self.convert(n, dst, l.norms[2].0);
+                self.project(n, &l.up, wide, self.nvfp4.as_ref());
+                self.gate(n);
+                self.project(n, &l.down, tmp, self.nvfp4.as_ref());
+                text_residual(n, dst, tmp, l.norms[3].0, s);
+            }
         }
         text_readout(
             rows,
@@ -568,12 +575,16 @@ impl Engine {
                 check(cudaGraphExecDestroy(g));
             }
         }
-        let n = m.next_power_of_two();
+        let n = m.next_power_of_two().min(MAX);
+        let tile = n.min(MLP_ROWS);
+        for buf in [&mut self.h, &mut self.tmp, &mut self.wide, &mut self.q] {
+            *buf = Device(null_mut());
+        }
         self.h = Device::new(n * HIDDEN_BYTES);
         self.tmp = Device::new(n * HIDDEN_BYTES);
-        self.wide = Device::new(n * 15360 * 2);
+        self.wide = Device::new((n * 6144).max(tile * 15360) * 2);
         self.q = Device::new(
-            n * 7680
+            (n * 2048).max(tile * 7680)
                 * if self.precision == Precision::Bf16 {
                     2
                 } else {

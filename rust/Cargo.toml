@@ -7,6 +7,7 @@ edition = "2021"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+libc = { version = "0.2", optional = true }
 rustfft = { version = "6.4", optional = true }
 image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
 base64 = { version = "0.22", optional = true }
@@ -26,4 +27,4 @@ required-features = ["native"]
 [features]
 cuda = []
 sm120 = ["cuda"]
-native = ["sm120", "dep:rustfft", "dep:image", "dep:base64", "dep:regex", "dep:unicode-normalization-alignments", "dep:serde_json", "dep:tokenizers", "dep:tiny_http"]
+native = ["sm120", "dep:libc", "dep:rustfft", "dep:image", "dep:base64", "dep:regex", "dep:unicode-normalization-alignments", "dep:serde_json", "dep:tokenizers", "dep:tiny_http"]

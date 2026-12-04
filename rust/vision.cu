@@ -1,4 +1,4 @@
-// Included by text.cu to share tiled attention and block reductions.
+// Included by text.cu to share its block reductions and tensor-core helpers.
 #include <cublas_v2.h>
 
 __device__ int patch_row(int y, int x, int w) {
@@ -82,21 +82,8 @@ __global__ void vision_bias(B *x, const B *bias, int width, bool gelu) {
 
 // The tower's attention as FlashAttention-2 (head size 64, 16 query heads over 8 key/value heads, no mask): four
 // warps take 64 queries, 16 each; tiles of 64 keys and values pass through shared memory once per block; scores,
-// probabilities and outputs stay in registers in the layout of the BF16 m16n8k16 tensor-core instruction. The same
-// arithmetic as attend<true>: FP32 scores and sums, BF16 probabilities, output rounded to BF16.
-__device__ __forceinline__ void mma16816(float *c, const unsigned *a, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-__device__ __forceinline__ unsigned bf16x2(float lo, float hi) {
-    __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
-    return *reinterpret_cast<unsigned *>(&v);
-}
-__device__ __forceinline__ unsigned bf16x2(B lo, B hi) {
-    return unsigned(__bfloat16_as_ushort(lo)) | unsigned(__bfloat16_as_ushort(hi)) << 16;
-}
+// probabilities and outputs stay in registers in the layout of the BF16 m16n8k16 tensor-core instruction. FP32 scores
+// and sums, BF16 probabilities, output rounded to BF16.
 __global__ void __launch_bounds__(128) vision_flash(const B *x, B *out, int n) {
     constexpr int T = 64, P = 72;  // keys per tile; padded rows keep the fragment reads free of bank conflicts
     __shared__ __align__(16) B ks[T * P], vs[T * P];

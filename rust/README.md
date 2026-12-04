@@ -89,9 +89,9 @@ Measured on 2026-12-04 against the Python server on the same device: stock is th
 | 3 frames, 960×576 (633 tokens), median | 610 ms | 398 ms | **216 ms** |
 | 20 frames, 1280×720 (973 tokens), median | 888 ms | 489 ms | **358 ms** |
 | 52 synthetic crops, 384×384 (237 tokens), median | 233 ms | 117 ms | **70 ms** |
-| Memory used by d1 (MemAvailable before and while serving) | | 5.6 GB | **1.9–2.3 GB** |
+| Memory used by d1 (MemAvailable before and while serving) | | 5.6 GB | **1.9–2.4 GB** |
 
-The Rust worker's memory rose from 1.9 to 2.3 GB over twelve consecutive runs of the same build, while its own heap stayed at 0.3 GB; the rest is GPU allocations.
+The Rust worker's memory rose with nearly every consecutive run of the same build, from 1.9 to 2.4 GB over twenty runs, while its own heap stayed at 0.3 GB; the rest is GPU allocations.
 
 | 52 synthetic crops with true boxes | Stock | Recipe | Rust |
 |---|---:|---:|---:|

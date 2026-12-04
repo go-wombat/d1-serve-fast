@@ -338,25 +338,34 @@ void text_readout(int n, const B *h, const B *g, const B *table, const int *ids,
 // The MLP down projection consumes SwiGLU directly.
 template<bool Gate>
 __global__ void int8_rows(const B *x, const B *gain, signed char *q, float *scales) {
-    // Eight values per access; a thread takes every 256th group of eight.
+    // Eight values per access; a thread takes every 256th group of eight. All of a row's loads are issued before
+    // any arithmetic, which keeps enough memory requests in flight.
     constexpr int width = Gate ? 7680 : 2048, groups = (width / 8 + 255) / 256;
     int r = blockIdx.x, t = threadIdx.x;
     x += r * (Gate ? 2 * width : width);
-    float values[groups][8] = {}, ss = 0;
+    uint4 raw[groups], up[Gate ? groups : 1];
 #pragma unroll
     for (int i = 0; i < groups; ++i) {
         int j = (t + 256 * i) * 8;
-        if (j >= width) continue;
-        load_bf16<8>(x + j, values[i]);
-        float up[8];
-        if (Gate) load_bf16<8>(x + j + width, up);
+        if (j < width) {
+            raw[i] = *reinterpret_cast<const uint4 *>(x + j);
+            if (Gate) up[i] = *reinterpret_cast<const uint4 *>(x + j + width);
+        }
+    }
+    float values[groups][8] = {}, ss = 0;
+#pragma unroll
+    for (int i = 0; i < groups; ++i) {
+        if ((t + 256 * i) * 8 >= width) continue;
+        load_bf16<8>(reinterpret_cast<const B *>(&raw[i]), values[i]);
+        float u[8];
+        if (Gate) load_bf16<8>(reinterpret_cast<const B *>(&up[i]), u);
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             float v = values[i][e];
             // BF16 where the model rounds (SwiGLU, then RMSNorm below): on the Orin's boxes this matched the
             // checkpoint's presence answers where FP32 here changed one in 52.
             if (Gate)
-                v = float(B(float(B(v / (1.f + expf(-v)))) * up[e]));
+                v = float(B(float(B(v / (1.f + expf(-v)))) * u[e]));
             values[i][e] = v;
             if (gain) ss += v * v;
         }

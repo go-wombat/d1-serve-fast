@@ -2,22 +2,29 @@
 
 ## GPU-resident text weights
 
-For desktop CUDA 13, build with the CUDA feature and use the GPU text command. Set `CUDA_LIB` to the directory containing `libcudart.so.13`. The commands below use the path from the test container.
+The desktop text command targets SM120 (RTX PRO 2000 Blackwell). Build with CUDA 13 `nvcc` on PATH, Rust 1.88 and [CUTLASS 4.3.3](https://github.com/NVIDIA/cutlass/tree/v4.3.3). Set `CUTLASS` to the checkout root and `CUDA_LIB` to the directory containing `libcudart.so.13`. The runtime paths below are from the test container. The compiler and CUTLASS headers are only needed at build time.
 
 ```sh
+export CUTLASS=/path/to/cutlass-4.3.3
 export CUDA_HOME=/opt/runtime/nvidia/cu13
 export CUDA_LIB="$CUDA_HOME/lib"
 export LD_LIBRARY_PATH="$CUDA_LIB:${LD_LIBRARY_PATH:-}"
-RUSTFLAGS="-L native=$CUDA_LIB" cargo build --release --locked --manifest-path rust/Cargo.toml --features cuda
+RUSTFLAGS="-L native=$CUDA_LIB" cargo build --release --locked --manifest-path rust/Cargo.toml --features sm120
 printf '%s\n' '{"state":"Please send the invoice tomorrow.","questions":{"q":{"type":"noul","instructions":"Does this text contain personally identifiable information?"}}}' |
   python -m rust.gpu --checkpoint /models/checkpoint
 ```
 
 Rust maps the checkpoint and converts linear weights on the CPU to rowwise E4M3FN. It uploads fused projections with their FP32 scales in shared CUDA allocations. The tied 500 MiB BF16 vocabulary stays on the GPU. The loader skips vision. The upload is **1,901.3 MiB** for 229 text parameters including scales, down from **3,297.4 MiB** for 286 BF16 parameters before fusion. These figures measure weight transfers only. Both paths ultimately use FP8 projections.
 
-Python tokenizes and identifies answer slots. Rust allocates a pinned host buffer and a GPU input buffer for each graph size. It packs token IDs, positions, answer offsets and segment boundaries, then copies them on the current CUDA stream. The copy finishes before the worker can reuse the host buffer. PyTorch views retain the GPU allocation at the same address across replays. PyTorch still captures and runs the forward pass with TorchAO activation quantization except at the MLP down projection, where the CUDA kernel below supplies FP8 inputs. Rust scores compact answers. The regular HTTP worker is unchanged.
+Python tokenizes and identifies answer slots. Rust allocates a pinned host buffer and a GPU input buffer for each graph size. It packs token IDs, positions, answer offsets and segment boundaries, then copies them on the current CUDA stream. The copy finishes before the worker can reuse the host buffer. PyTorch views retain the GPU allocation at the same address across replays. PyTorch still captures and replays the forward pass, manages temporary tensors and runs attention, convolutions, residual operations and the final answer projection. TorchAO still wraps the loaded weights. Rust scores compact answers. The regular HTTP worker is unchanged.
 
 See [CUDA memory management](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__MEMORY.html) for pinned transfers and [FlashInfer](https://arxiv.org/html/2501.01005v1) for the fixed-address constraint during graph replay.
+
+### Native FP8 projections
+
+Each of the 24 layers has four FP8 matrix multiplications. Rust selects the tile and launches [CUTLASS](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/gemm_api_3x.html) on the graph stream. The epilogue applies both row scales before writing BF16. The 48 input projections combine [RMSNorm](https://arxiv.org/abs/1910.07467) and E4M3 conversion in one CUDA kernel. The operator output uses plain row conversion. The MLP down projection takes the single-pass SwiGLU output. Other normalizations remain in PyTorch.
+
+A direct cuBLASLt outer-vector scaling probe returned NOT_SUPPORTED on this setup. The final CUTLASS dispatch matched PyTorch exactly on five synthetic (M, N, K) cases covering all four tile shapes. These were (48, 2048, 7680), (96, 6144, 2048), (96, 2048, 2048), (96, 15360, 2048) and (160, 3088, 2048). Against an FP32 RMSNorm reference on synthetic BF16 inputs, 19 of 425,984 FP8 bytes differed. The largest absolute scale difference was 3.73e-9.
 
 ### Desktop results
 
@@ -30,12 +37,17 @@ RTX PRO 2000, CUDA 13, Rust 1.88. Each run used the same 116 short synthetic tex
 | Rust FP8 upload and input packing | 6.858 ms |
 | Rust also allocates and copies graph inputs | 6.895 ms |
 | Single-pass CUDA SwiGLU and FP8 conversion | 6.853 ms |
+| Native RMSNorm and CUTLASS, tile height selected by row count | 7.050 ms |
+| Select height by row count and output width | 6.936 ms |
+| Also select tile width (current SM120 build) | 6.907 ms |
 
-The last change reduced the measured median by 0.042 ms (0.6%). This small difference is from separate runs. In the earlier loader check, all 333 tensor fingerprints matched the original, including scales and rotary buffers. On a separate CUDA stream, all four input views matched the Python reference for two packed rows with reordered slots and again after reusing the buffers for one shorter row. At a threshold of 0.5 all 116 decisions matched the reference. Probabilities differed on 107 texts by up to 0.02146. Earlier runs also showed variation before scoring. Its cause remains unresolved.
+The native port moves all 96 FP8 projections out of PyTorch's scaled matrix multiplication. Its median was 0.054 ms higher than the [previous SwiGLU build](https://github.com/go-wombat/d1-serve-fast/tree/0807cfb/rust) in separate runs. There was no measured end-to-end speedup. All 116 decisions matched the original reference at 0.5. Probabilities differed on 106 texts by up to 0.02625. This comparison measures agreement on one workload.
+
+In the earlier loader check, all 333 tensor fingerprints matched the original, including scales and rotary buffers. On a separate CUDA stream, all four input views matched the Python reference for two packed rows with reordered slots and again after reusing the buffers for one shorter row. Before the native projection port, all 116 decisions matched the reference at 0.5. Probabilities differed on 107 texts by up to 0.02146. Earlier runs also showed variation before scoring. Its cause remains unresolved.
 
 ### Single-pass SwiGLU
 
-The desktop text command uses [swiglu.cu](swiglu.cu) in all 24 MLPs. The generated Triton kernel already fused SwiGLU and quantization but evaluated SwiGLU twice. The CUDA kernel keeps 30 products per thread across the row maximum. It writes E4M3 values and one FP32 scale per row. The down projection still uses the same scaled matrix multiplication.
+The desktop text command uses [swiglu.cu](swiglu.cu) in all 24 MLPs. The generated Triton kernel already fused SwiGLU and quantization but evaluated SwiGLU twice. The CUDA kernel keeps 30 products per thread across the row maximum. It writes E4M3 values and one FP32 scale per row. The down projection consumes both outputs directly.
 
 The Python wrapper uses PyTorch 2.14's private `torch.cuda._compile_kernel` with NVRTC before graph capture. The kernel assumes d1's 7,680-wide MLP and was tested on SM 120. It is separate from the HTTP worker and the Orin implementation.
 

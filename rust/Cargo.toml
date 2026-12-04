@@ -12,3 +12,4 @@ safetensors = { version = "0.6", default-features = false, features = ["std"] }
 
 [features]
 cuda = []
+sm120 = ["cuda"]

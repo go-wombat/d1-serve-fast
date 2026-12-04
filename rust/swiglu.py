@@ -6,6 +6,8 @@ from types import MethodType
 
 import torch
 
+from . import projections
+
 
 @cache
 def kernel():
@@ -17,7 +19,7 @@ def kernel():
 def outputs(x):
     return (
         x.new_empty((x.shape[0], 7680), dtype=torch.float8_e4m3fn),
-        x.new_empty((x.shape[0], 1), dtype=torch.float32),
+        projections.scales(x),
     )
 
 
@@ -42,18 +44,12 @@ def forward(self, x):
     gate_up = self.fused_linear(x)
     q, scale = quantize(gate_up.reshape(-1, 15360))
     w = self.w2.weight
-    y = torch._scaled_mm(
-        q,
-        w.qdata.t(),
-        scale,
-        w.scale.t(),
-        out_dtype=x.dtype,
-        use_fast_accum=w.mm_config.use_fast_accum,
-    )
+    y = projections.mm(q, w.qdata, scale, w.scale)
     return y.view_as(x)
 
 
 def enable(lm):
+    projections.enable(lm)
     kernel()
     for layer in lm.layers:
         mlp = layer.feed_forward

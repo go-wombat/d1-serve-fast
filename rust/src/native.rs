@@ -122,12 +122,15 @@ impl File {
         Matrix { data, n, k }
     }
     fn matrix(&self, prefix: &str, names: &[&str], n: i32, k: i32, precision: Precision) -> Matrix {
-        let keys: Vec<_> = names
+        let names: Vec<_> = names
             .iter()
-            .map(|name| {
-                CString::new(format!("model.language_model.{prefix}.{name}.weight")).unwrap()
-            })
+            .map(|name| format!("model.language_model.{prefix}.{name}.weight"))
             .collect();
+        self.matrix_named(&names, n, k, precision)
+    }
+    fn matrix_named(&self, names: &[String], n: i32, k: i32, precision: Precision) -> Matrix {
+        let prefix = &names[0];
+        let keys: Vec<_> = names.iter().map(|name| CString::new(name.as_str()).unwrap()).collect();
         let names: Vec<_> = keys.iter().map(|s| s.as_ptr()).collect();
         let p = unsafe {
             gpu::weights_matrix(

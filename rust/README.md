@@ -114,7 +114,22 @@ Changes made for the Orin. They apply to every build; the RTX PRO 2000 has not b
 
 The device ran in MAXN_SUPER mode with the default clock governor; under back-to-back frames the GPU stayed at its top 1,020 MHz. Answering a frame is GPU-bound: kernels fill the inference time without gaps, three quarters of it in matrix products at about 60% of the Orin's tensor-core peak (21 INT8 TOPS, 10 BF16 TFLOPS).
 
-Loading takes about 46 s: the Orin's CPU quantizes the weights.
+`D1_VISION_INT8=1`, an experiment and off by default, quantizes the vision tower's projections as the language model's: INT8 rows rounded from BF16 with one scale per row and per output channel, the residual added in the epilogue. The patchifier and the projector stay BF16. Against the default build on the Orin:
+
+| Box question | BF16 vision | `D1_VISION_INT8=1` |
+|---|---:|---:|
+| 640×512 frame, median | 132 ms | **113 ms** |
+| 960×576 frame, median | 217 ms | **189 ms** |
+| 1280×720 frame, median | 358 ms | **314 ms** |
+| 384×384 crop, median | 69 ms | **60 ms** |
+| Presence answers differing from stock, of 142 pictures | 1 | 3 |
+| Mean change of the presence probability from stock, crops / frames | 0.014 / 0.011 | 0.018 / 0.013 |
+| IoU with stock where both found the object, crops / frames | 0.970 / 0.978 | 0.971 / 0.980 |
+| Memory | | about 135 MB less |
+
+The three differing answers sit at the threshold: 0.508 → 0.469, 0.52 → 0.485 and 0.491 → 0.52. It has been measured on the Orin only.
+
+Loading takes about 46 s, nearly all of it reading the 3.84 GB checkpoint from the SD card at about 88 MB/s; quantizing the weights takes about 2 s.
 
 ### Images
 

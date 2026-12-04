@@ -8,6 +8,10 @@ extern "C" {
     fn vision_attention(n: i32, w: i32, x: P, qg: P, kg: P, out: P, s: P);
     fn vision_silu(n: i32, gate: P, up: P, s: P);
     fn vision_project(n: i32, x: P, bias: P, width: i32, gelu: bool, s: P);
+    fn vision_normalize_int8(n: i32, x: P, g: P, q: P, scales: P, s: P);
+    fn vision_quantize_rows(n: i32, x: P, q: P, scales: P, s: P);
+    fn vision_silu_int8(n: i32, gate: P, up: P, q: P, scales: P, s: P);
+    fn vision_int8(m: i32, n: i32, k: i32, x: P, w: P, xs: P, ws: P, y: P, ldy: i32, add: bool, s: P) -> i32;
     #[cfg(d1_orin)]
     fn bf16_mm(m: i32, n: i32, k: i32, x: P, w: P, out: P, stride: i32, add: bool, s: P) -> i32;
 }
@@ -84,15 +88,20 @@ impl Picture {
         })
     }
 }
+// D1_VISION_INT8=1 (an experiment) quantizes the tower's projections, not the patchifier or the projector.
+enum Linear {
+    Bf16(Device),
+    Int8(Matrix),
+}
 enum Operator {
     Conv {
-        input: Device,
+        input: Linear,
         kernel: Device,
     },
     Attention {
-        q: Device,
-        k: Device,
-        v: Device,
+        q: Linear,
+        k: Linear,
+        v: Linear,
         qg: Device,
         kg: Device,
     },
@@ -100,11 +109,11 @@ enum Operator {
 struct Layer {
     norm: Device,
     op: Operator,
-    out: Device,
+    out: Linear,
     ffn: Device,
-    gate: Device,
-    up: Device,
-    down: Device,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
 }
 struct Workspace {
     capacity: usize,
@@ -113,6 +122,8 @@ struct Workspace {
     x: Device,
     a: Device,
     b: Device,
+    q: Device,
+    scales: Device,
 }
 impl Workspace {
     fn new(n: usize) -> Self {
@@ -124,12 +135,15 @@ impl Workspace {
             x: Device::new(n * 1024 * 2),
             a: Device::new(n * 3072 * 2),
             b: Device::new(n * 2560 * 2),
+            q: Device::new(n * 2560),
+            scales: Device::new(n * 4),
         }
     }
 }
 pub(super) struct Vision {
     handle: P,
     stream: P,
+    int8: bool,
     work: Workspace,
     patch: Device,
     norm: Device,
@@ -166,27 +180,36 @@ impl Vision {
         let proj = |name: &str, shape: &[usize]| {
             f.named(&format!("model.multi_modal_projector.{name}"), shape)
         };
+        let int8 = std::env::var("D1_VISION_INT8").as_deref() == Ok("1");
         let mut layers = vec![];
         for i in 0..14 {
             let t = |name: &str, shape: &[usize]| tower(&format!("layers.{i}.{name}"), shape);
+            let l = |name: &str, n: usize, k: usize| {
+                if int8 {
+                    let name = format!("model.vision_tower.layers.{i}.{name}.weight");
+                    Linear::Int8(f.matrix_named(&[name], n as i32, k as i32, Precision::Int8))
+                } else {
+                    Linear::Bf16(t(name, &[n, k]))
+                }
+            };
             let (op, out) = if i >= 2 && i % 2 == 0 {
                 (
                     Operator::Attention {
-                        q: t("self_attn.q_proj", &[1024, 1024]),
-                        k: t("self_attn.k_proj", &[512, 1024]),
-                        v: t("self_attn.v_proj", &[512, 1024]),
+                        q: l("self_attn.q_proj", 1024, 1024),
+                        k: l("self_attn.k_proj", 512, 1024),
+                        v: l("self_attn.v_proj", 512, 1024),
                         qg: t("self_attn.q_layernorm", &[64]),
                         kg: t("self_attn.k_layernorm", &[64]),
                     },
-                    t("self_attn.out_proj", &[1024, 1024]),
+                    l("self_attn.out_proj", 1024, 1024),
                 )
             } else {
                 (
                     Operator::Conv {
-                        input: t("conv.in_proj", &[3072, 1024]),
+                        input: l("conv.in_proj", 3072, 1024),
                         kernel: t("conv.spatial_conv", &[1024, 1, 3, 3]),
                     },
-                    t("conv.out_proj", &[1024, 1024]),
+                    l("conv.out_proj", 1024, 1024),
                 )
             };
             layers.push(Layer {
@@ -194,15 +217,16 @@ impl Vision {
                 op,
                 out,
                 ffn: t("ffn_norm", &[1024]),
-                gate: t("feed_forward.w1", &[2560, 1024]),
-                up: t("feed_forward.w3", &[2560, 1024]),
-                down: t("feed_forward.w2", &[1024, 2560]),
+                gate: l("feed_forward.w1", 2560, 1024),
+                up: l("feed_forward.w3", 2560, 1024),
+                down: l("feed_forward.w2", 1024, 2560),
             });
             unsafe { gpu::discard_pages(f.0) }
         }
         Self {
             handle,
             stream,
+            int8,
             work: Workspace::new(n),
             layers,
             patch: tower("patchifier", &[1024, 1536]),
@@ -222,12 +246,14 @@ impl Vision {
             self.work = Workspace::new(n as usize)
         }
         let s = self.stream;
-        let (rgb, h, x, a, b) = (
+        let (rgb, h, x, a, b, q, sc) = (
             self.work.rgb.0,
             self.work.h.0,
             self.work.x.0,
             self.work.a.0,
             self.work.b.0,
+            self.work.q.0,
+            self.work.scales.0,
         );
         let mm = |m, n, k, input, w: &Device, out, stride, add| {
             #[cfg(d1_orin)]
@@ -235,6 +261,20 @@ impl Vision {
             #[cfg(not(d1_orin))]
             let rc = blas_mm(self.handle, m, n, k, input, w.0, out, stride, add);
             check(rc)
+        };
+        // In INT8 mode a projection reads the rows last quantized into q, not its BF16 input.
+        let project = |m, n, k, input, w: &Linear, out, stride, add| match w {
+            Linear::Bf16(w) => mm(m, n, k, input, w, out, stride, add),
+            Linear::Int8(w) => check(vision_int8(
+                m, n, k, q, w.data.0, sc, w.data.0.byte_add((n * k) as usize), out, stride, add, s,
+            )),
+        };
+        let norm = |gain: &Device| {
+            if self.int8 {
+                vision_normalize_int8(n, h, gain.0, q, sc, s)
+            } else {
+                vision_normalize(n, h, gain.0, null_mut(), x, s)
+            }
         };
         check(cudaMemcpyAsync(
             rgb,
@@ -247,25 +287,38 @@ impl Vision {
         mm(n, 1024, 1536, a, &self.patch, h, 1024, false);
         vision_normalize(n, h, self.norm.0, null_mut(), h, s);
         for layer in &self.layers {
-            vision_normalize(n, h, layer.norm.0, null_mut(), x, s);
+            norm(&layer.norm);
             match &layer.op {
                 Operator::Conv { input, kernel } => {
-                    mm(n, 3072, 1024, x, input, a, 3072, false);
+                    project(n, 3072, 1024, x, input, a, 3072, false);
                     vision_spatial(p.h, p.w, a, kernel.0, x, s);
                 }
-                Operator::Attention { q, k, v, qg, kg } => {
-                    mm(n, 1024, 1024, x, q, a, 2048, false);
-                    mm(n, 512, 1024, x, k, a.byte_add(1024 * 2), 2048, false);
-                    mm(n, 512, 1024, x, v, a.byte_add(1536 * 2), 2048, false);
+                Operator::Attention {
+                    q: wq,
+                    k: wk,
+                    v: wv,
+                    qg,
+                    kg,
+                } => {
+                    project(n, 1024, 1024, x, wq, a, 2048, false);
+                    project(n, 512, 1024, x, wk, a.byte_add(1024 * 2), 2048, false);
+                    project(n, 512, 1024, x, wv, a.byte_add(1536 * 2), 2048, false);
                     vision_attention(n, p.w, a, qg.0, kg.0, x, s);
                 }
             }
-            mm(n, 1024, 1024, x, &layer.out, h, 1024, true);
-            vision_normalize(n, h, layer.ffn.0, null_mut(), x, s);
-            mm(n, 2560, 1024, x, &layer.gate, a, 2560, false);
-            mm(n, 2560, 1024, x, &layer.up, b, 2560, false);
-            vision_silu(n, a, b, s);
-            mm(n, 1024, 2560, a, &layer.down, h, 1024, true);
+            if self.int8 {
+                vision_quantize_rows(n, x, q, sc, s);
+            }
+            project(n, 1024, 1024, x, &layer.out, h, 1024, true);
+            norm(&layer.ffn);
+            project(n, 2560, 1024, x, &layer.gate, a, 2560, false);
+            project(n, 2560, 1024, x, &layer.up, b, 2560, false);
+            if self.int8 {
+                vision_silu_int8(n, a, b, q, sc, s);
+            } else {
+                vision_silu(n, a, b, s);
+            }
+            project(n, 1024, 2560, a, &layer.down, h, 1024, true);
         }
         vision_normalize(n, h, self.gain.0, self.bias.0, x, s);
         mm(n / 4, 4096, 4096, x, &self.w1, a, 4096, false);

@@ -89,23 +89,6 @@ __global__ void vision_bias(B *x, const B *bias, int width, bool gelu) {
     x[i] = gelu ? B(.5f * v * (1.f + erff(v * .7071067811865475f))) : B(v);
 }
 
-// ldmatrix: four 8x8 BF16 matrices from shared memory into m16n8k16 fragments, as stored or transposed; and an
-// asynchronous 16-byte copy from global to shared memory, zero-filled when invalid.
-__device__ __forceinline__ void ldsm4(unsigned *r, const B *p) {
-    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
-}
-__device__ __forceinline__ void ldsm4t(unsigned *r, const B *p) {
-    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
-}
-__device__ __forceinline__ void copy16(B *dst, const B *src, bool valid) {
-    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(valid ? 16 : 0));
-}
-
 // The tower's attention as FlashAttention-2 (head size 64, 16 query heads over 8 key/value heads, no mask): four
 // warps take 64 queries, 16 each. Tiles of 64 keys and values pass through shared memory once per block, the next
 // copied while the current one is read into fragments with ldmatrix. Scores, probabilities and outputs stay in

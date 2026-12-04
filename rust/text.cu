@@ -117,7 +117,7 @@ __global__ void rotate(B *x, const B *qg, const B *kg, const int *ids, bool slid
     }
 }
 
-// One m16n8k16 BF16 tensor-core product with FP32 sums, and BF16 pairs packed for its operands (both flash kernels).
+// One m16n8k16 BF16 tensor-core product with FP32 sums, and a BF16 pair packed for its operands (both flash kernels).
 __device__ __forceinline__ void mma16816(float *c, const unsigned *a, unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};"
@@ -128,15 +128,29 @@ __device__ __forceinline__ unsigned bf16x2(float lo, float hi) {
     __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
     return *reinterpret_cast<unsigned *>(&v);
 }
-__device__ __forceinline__ unsigned bf16x2(B lo, B hi) {
-    return unsigned(__bfloat16_as_ushort(lo)) | unsigned(__bfloat16_as_ushort(hi)) << 16;
+
+// ldmatrix: four 8x8 BF16 matrices from shared memory into m16n8k16 fragments, as stored or transposed; and an
+// asynchronous 16-byte copy from global to shared memory, zero-filled when invalid.
+__device__ __forceinline__ void ldsm4(unsigned *r, const B *p) {
+    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void ldsm4t(unsigned *r, const B *p) {
+    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void copy16(B *dst, const B *src, bool valid) {
+    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(src), "r"(valid ? 16 : 0));
 }
 
 // FlashAttention-2 for the language layers on BF16 tensor cores, as vision_flash with head size 128 and 16 query
 // heads over 4 key/value heads. A query sees the keys of its sequence; in sliding layers only itself and the 255
 // before it, in full layers all but other questions' rows. The sigmoid gate scales the output.
 __global__ void __launch_bounds__(128) text_flash(const B *x, const int *ids, bool sliding, B *out, int m, int start) {
-    constexpr int T = 64, P = 136;  // keys per tile; padded rows keep the fragment reads free of bank conflicts
+    constexpr int T = 64, P = 136;  // keys per tile; padded rows keep ldmatrix free of bank conflicts
     __shared__ __align__(16) B ks[T * P], vs[T * P];
     __shared__ int groups[T], lo, hi;
     int h = blockIdx.y, kv = h / 4, warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
@@ -191,9 +205,11 @@ __global__ void __launch_bounds__(128) text_flash(const B *x, const int *ids, bo
         __syncthreads();
         float s[8][4] = {};  // scores for keys 8b..8b+7: rows g (0, 1) and g + 8 (2, 3), keys 2t and 2t + 1
         for (int b = 0; b < 8; ++b)
-            for (int j = 0; j < 8; ++j) {
-                const unsigned *k = reinterpret_cast<const unsigned *>(ks + (8 * b + g) * P + 16 * j + 2 * t);
-                mma16816(s[b], q[j], k[0], k[4]);
+            for (int j = 0; j < 8; j += 2) {
+                unsigned k[4];  // keys 8b..8b+7: dimensions 16j.., 16j+8.., 16(j+1).., 16(j+1)+8..
+                ldsm4(k, ks + (8 * b + lane % 8) * P + 16 * (j + lane / 16) + 8 * (lane / 8 % 2));
+                mma16816(s[b], q[j], k[0], k[1]);
+                mma16816(s[b], q[j + 1], k[2], k[3]);
             }
         float high[2] = {peak[0], peak[1]};
         for (int b = 0; b < 8; ++b)
@@ -227,11 +243,14 @@ __global__ void __launch_bounds__(128) text_flash(const B *x, const int *ids, bo
             o[d][1] *= factor[0];
             o[d][2] *= factor[1];
             o[d][3] *= factor[1];
-            for (int j = 0; j < 4; ++j) {
-                const B *v = vs + (16 * j + 2 * t) * P + 8 * d + g;
-                mma16816(o[d], p[j], bf16x2(v[0], v[P]), bf16x2(v[8 * P], v[9 * P]));
-            }
         }
+        for (int d = 0; d < 16; d += 2)
+            for (int j = 0; j < 4; ++j) {
+                unsigned v[4];  // keys 16j.. and 16j+8.. for dimensions 8d.. and 8(d+1)..
+                ldsm4t(v, vs + (16 * j + 8 * (lane / 8 % 2) + lane % 8) * P + 8 * (d + lane / 16));
+                mma16816(o[d], p[j], v[0], v[1]);
+                mma16816(o[d + 1], p[j], v[2], v[3]);
+            }
     }
     for (int i = 0; i < 2; ++i) {
         sum[i] += __shfl_xor_sync(0xffffffff, sum[i], 1);

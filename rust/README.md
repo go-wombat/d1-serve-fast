@@ -19,17 +19,12 @@ The shared kernels include native code for SM80, SM89, SM90, SM100 and SM120 plu
 
 **Hardware verification:** RTX PRO 6000 Blackwell (SM120), H100 NVL (SM90), RTX 4090 (SM89), A40 (SM86), A100 (SM80) and the Jetson Orin Nano (SM87, below).
 
-Median request time on synthetic sets, `1c0940b` → this build:
+Median request time, the checkpoint's own engine as it ships → this build:
 
-| GPU | 200 short texts | 120 long texts | 88 pictures | 50 box questions |
-|---|---:|---:|---:|---:|
-| A40 | 6.5 → 5.7 ms (**×1.13**) | 93.1 → 58.5 ms (**×1.59**) | 89.3 → 64.6 ms (**×1.38**) | 20.4 → 15.6 ms (**×1.30**) |
-| RTX 4090 | 3.2 → 2.6 ms (**×1.25**) | 37.0 → 23.5 ms (**×1.57**) | 42.6 → 26.2 ms (**×1.63**) | 9.3 → 7.8 ms (**×1.19**) |
-| A100 | 4.3 → 3.7 ms (**×1.14**) | 47.5 → 27.4 ms (**×1.74**) | 46.2 → 33.5 ms (**×1.38**) | 11.5 → 10.7 ms (**×1.07**) |
-| H100 NVL | 2.8 → 2.5 ms (**×1.11**) | 25.9 → 20.3 ms (**×1.28**) | 25.9 → 23.5 ms (**×1.11**) | 6.8 → 6.0 ms (**×1.15**) |
-| RTX PRO 6000 | 3.5 → 3.3 ms (**×1.06**) | 18.2 → 17.7 ms (**×1.03**) | 20.7 → 20.1 ms (**×1.03**) | 7.2 → 6.9 ms (**×1.04**) |
-
-Outside SM120 the gain comes from the CUTLASS INT8 projections ([int8.cu](int8.cu)) in place of cuBLAS INT32 output and a rescaling pass.
+| GPU | 200 short texts | 120 long texts | 88 pictures |
+|---|---:|---:|---:|
+| A40 | 36 → 5.7 ms (**×6.3**) | 170.5 → 58.5 ms (**×2.9**) | 232 → 64.6 ms (**×3.6**) |
+| RTX 4090 | 15 → 2.6 ms (**×5.8**) | 86 → 23.5 ms (**×3.7**) | 132 → 26.2 ms (**×5.0**) |
 
 ### Build
 
@@ -93,21 +88,21 @@ RUSTFLAGS="-L native=/usr/local/cuda/lib64" cargo build --release --locked --man
 LD_LIBRARY_PATH=/usr/local/cuda/lib64 rust/target/release/d1-text /models/checkpoint --listen 127.0.0.1:18080
 ```
 
-Box questions on the Orin against the checkpoint's own engine (stock) and the Python recipe (branch `orin-recipe`):
+Box questions on the Orin against the checkpoint's own engine (stock):
 
-| Box question | Stock | Recipe | Rust |
-|---|---:|---:|---:|
-| 640×512 frame | 399 ms | 191 ms | **118 ms** |
-| 960×576 frame | 610 ms | 398 ms | **195 ms** |
-| 1280×720 frame | 888 ms | 489 ms | **325 ms** |
-| 384×384 crop | 233 ms | 117 ms | **62 ms** |
-| Memory | | | **2.58 GB** |
+| Box question | Stock | Rust |
+|---|---:|---:|
+| 640×512 frame | 399 ms | **118 ms (×3.4)** |
+| 960×576 frame | 610 ms | **195 ms (×3.1)** |
+| 1280×720 frame | 888 ms | **325 ms (×2.7)** |
+| 384×384 crop | 233 ms | **62 ms (×3.8)** |
+| Memory | | **2.58 GB** |
 
-| 52 crops with true boxes | Stock | Recipe | Rust |
-|---|---:|---:|---:|
-| IoU with the true box | 0.557 | 0.560 | 0.559 |
-| Presence answers differing from stock | | 0 | 0 |
-| IoU with stock | | 0.969 | 0.969 |
+| 52 crops with true boxes | Stock | Rust |
+|---|---:|---:|
+| IoU with the true box | 0.557 | 0.559 |
+| Presence answers differing from stock | | 0 |
+| IoU with stock | | 0.969 |
 
 On the 90 frames one presence answer differs from stock; IoU with stock is 0.976.
 

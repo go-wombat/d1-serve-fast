@@ -17,15 +17,19 @@ One Linux x86-64 image selects its language kernels from the visible GPU at star
 
 The shared kernels include native code for SM80, SM89, SM90, SM100 and SM120 plus compute_80 PTX. Under [NVIDIA's binary compatibility rules](https://docs.nvidia.com/cuda/blackwell-compatibility-guide/index.html), SM86 can use SM80 code. The specialized CUTLASS and NVFP4 objects remain SM120a-only. Explicitly incompatible precision settings fail before weight loading. A CUDA 13 compatible driver and enough GPU memory are required. This image does not cover pre-Ampere GPUs, AMD, Apple Silicon or ARM hosts.
 
-Tested on RTX PRO 6000, H100 NVL, RTX 4090, A40, A100 and Jetson Orin Nano (below). Request time, before → now:
+**Hardware verification:** RTX PRO 6000 Blackwell (SM120), H100 NVL (SM90), RTX 4090 (SM89), A40 (SM86), A100 (SM80) and the Jetson Orin Nano (SM87, below).
 
-| GPU | Short texts | Long texts | Pictures | Box questions |
+Median request time on synthetic sets, `1c0940b` → this build:
+
+| GPU | 200 short texts | 120 long texts | 88 pictures | 50 box questions |
 |---|---:|---:|---:|---:|
 | A40 | 6.5 → 5.7 ms (**×1.13**) | 93.1 → 58.5 ms (**×1.59**) | 89.3 → 64.6 ms (**×1.38**) | 20.4 → 15.6 ms (**×1.30**) |
 | RTX 4090 | 3.2 → 2.6 ms (**×1.25**) | 37.0 → 23.5 ms (**×1.57**) | 42.6 → 26.2 ms (**×1.63**) | 9.3 → 7.8 ms (**×1.19**) |
 | A100 | 4.3 → 3.7 ms (**×1.14**) | 47.5 → 27.4 ms (**×1.74**) | 46.2 → 33.5 ms (**×1.38**) | 11.5 → 10.7 ms (**×1.07**) |
 | H100 NVL | 2.8 → 2.5 ms (**×1.11**) | 25.9 → 20.3 ms (**×1.28**) | 25.9 → 23.5 ms (**×1.11**) | 6.8 → 6.0 ms (**×1.15**) |
 | RTX PRO 6000 | 3.5 → 3.3 ms (**×1.06**) | 18.2 → 17.7 ms (**×1.03**) | 20.7 → 20.1 ms (**×1.03**) | 7.2 → 6.9 ms (**×1.04**) |
+
+Outside SM120 the gain comes from the CUTLASS INT8 projections ([int8.cu](int8.cu)) in place of cuBLAS INT32 output and a rescaling pass.
 
 ### Build
 

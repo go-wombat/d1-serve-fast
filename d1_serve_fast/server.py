@@ -279,6 +279,8 @@ def main(text_experiment=None, text_loader=None):
         model = AutoModel.from_pretrained(str(args.checkpoint), trust_remote_code=True, dtype=torch.bfloat16,
                                           attn_implementation='sdpa', **straight).eval().to('cuda')
     else:
+        if args.quant != 'row' or not args.fuse or args.fp4 != 'none':
+            raise ValueError('The Rust CUDA loader uses fused rowwise FP8 weights')
         model = text_loader(args.checkpoint)
     drop_file_cache(args.checkpoint)
     model.fuse_projections = lambda: None  # fused below, as linears torchao quantizes
@@ -298,7 +300,7 @@ def main(text_experiment=None, text_loader=None):
               flush=True)
     backbone = model.model.language_model
 
-    if args.fuse:
+    if args.fuse and text_loader is None:
         torch.cuda.empty_cache()  # the sanity check's blocks back first: on an 8 GB Jetson the fusing ran out of memory
         fuse_linears(torch, backbone)
     linears = [(name, module) for name, module in backbone.named_modules() if isinstance(module, torch.nn.Linear)]
@@ -314,7 +316,7 @@ def main(text_experiment=None, text_loader=None):
     fp4_names = {name for name, module in linears if fp4(module, name)}
     if args.quant == 'int8':
         int8_linears(torch, backbone, eligible_names)
-    elif args.quant != 'none':
+    elif args.quant != 'none' and text_loader is None:
         if fp4_names:  # NVFP4 (FP4 values, an FP8 scale for each 16), weights and activations; FP8 elsewhere
             from .experimental.fp4 import NVFP4Linear
             modules = dict(backbone.named_modules())

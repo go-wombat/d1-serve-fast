@@ -12,13 +12,21 @@ printf '%s\n' '{"state":"Please send the invoice tomorrow.","questions":{"q":{"t
   python -m rust.gpu --checkpoint /models/checkpoint
 ```
 
-Rust maps the checkpoint once and uploads all 286 language tensors (3,297.4 MiB in BF16) to CUDA. Each PyTorch view shares its allocation. Input embeddings and the answer projection share one GPU table. The loader skips the 138 vision and projector tensors. Python still builds the model structure and tokenizes requests. Projection fusion and TorchAO FP8 conversion replace some original BF16 allocations. PyTorch still owns those replacements, graph buffers and inference. This is an experimental text command. The normal HTTP worker is unchanged.
+Rust maps the checkpoint and converts linear weights on the CPU to rowwise E4M3FN. It uploads fused projections with their FP32 scales in shared CUDA allocations. The tied 500 MiB BF16 vocabulary stays on the GPU. The loader skips vision. The upload is **1,901.3 MiB** for 229 text parameters including scales, down from **3,297.4 MiB** for 286 BF16 parameters before fusion. These figures measure weight transfers only. Both paths ultimately use FP8 projections.
 
-On RTX PRO 2000, the original loader took **6.86 ms** and the Rust GPU path took **6.85 ms** per short request. Both used the same 116 texts in separate runs in the same container. The medians exclude the first request for each graph size, leaving 108 timings per run. No decision changed at 0.5. Probabilities differed on 86 texts, by at most 0.01240.
+Python tokenizes and identifies answer slots. Rust packs token IDs, positions, absolute slot offsets and segment boundaries into the existing graph buffer and scores compact answers. PyTorch still owns graph buffers and runs inference with TorchAO activation quantization. The regular HTTP worker is unchanged.
 
-A diagnostic compared 333 tensor fingerprints after fusion and quantization, including weights, scales and rotary buffers. All matched. On identical logits, Rust and Python returned identical compact probabilities for all 116 inputs. In that separate launch, 57 probabilities differed from the saved reference by up to 0.02147, again with zero threshold flips. The source of the run-to-run variation before scoring remains unresolved.
+### Desktop results
 
-During graph preparation, process samples showed about 6,310 MiB GPU usage for the regular model and 3,096 MiB for the text loader. These snapshots include allocator reserves and different initialization work. They are neither peak measurements nor a steady-state saving attributable to Rust. In particular, the regular loader also initializes vision. Use device-level accounting since PyTorch's allocator counters omit the Rust CUDA allocations.
+RTX PRO 2000, CUDA 13, Rust 1.88. Each run used the same 116 short synthetic texts in the existing container. Medians exclude startup, HTTP and the first request per graph size, leaving 108 timings.
+
+| Path | Median |
+|---|---:|
+| Original loader | 6.865 ms |
+| Earlier Rust BF16 upload with TorchAO conversion | 6.854 ms |
+| Rust FP8 upload and input packing | 6.858 ms |
+
+There is no clear latency gain. All 333 tensor fingerprints matched the original, including scales and rotary buffers. A two-row input with padding and reordered slots matched the Python buffer byte for byte. At a threshold of 0.5 all 116 decisions matched the reference. Probabilities differed on 107 texts by up to 0.02146. Earlier runs also showed variation before scoring. Its cause remains unresolved.
 
 ## File-backed vocabulary experiment
 

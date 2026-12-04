@@ -68,6 +68,10 @@ pub unsafe extern "C" fn weights_upload(
     }
     let (a, b) = t.data_offsets;
     let src = &w.file[w.start + a..w.start + b];
+    upload(src)
+}
+
+unsafe fn upload(src: &[u8]) -> *mut c_void {
     let mut dst = ptr::null_mut();
     let mut status = cudaMalloc(&mut dst, src.len());
     if status == 0 {
@@ -83,7 +87,7 @@ pub unsafe extern "C" fn weights_upload(
         if !dst.is_null() {
             cudaFree(dst);
         }
-        eprintln!("CUDA status {status} loading {name}");
+        eprintln!("CUDA upload status {status}");
         return ptr::null_mut();
     }
     dst
@@ -101,4 +105,87 @@ pub unsafe extern "C" fn weights_free(data: *mut c_void) {
 #[no_mangle]
 pub unsafe extern "C" fn weights_close(handle: *mut c_void) {
     drop(Box::from_raw(handle.cast::<Checkpoint>()));
+}
+
+// E4M3FN, round to nearest even. Subnormals have a fixed step of 2^-9.
+fn e4m3(x: f32) -> u8 {
+    let sign = ((x.to_bits() >> 24) & 128) as u8;
+    let a = x.abs().min(448.);
+    let code = if a < 0.015625 {
+        (a * 512.).round_ties_even() as u8
+    } else {
+        let bits = a.to_bits();
+        let rounded = bits + 0x7ffff + ((bits >> 20) & 1);
+        ((rounded >> 20) - ((127 - 7) << 3)) as u8
+    };
+    sign | code
+}
+
+fn quantize_row(src: &[u8], dst: &mut [u8]) -> f32 {
+    let values = || {
+        src.chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let peak = values().map(|v| v & 0x7fff).max().unwrap_or(0);
+    // TorchAO divides the BF16 peak by 448 in BF16 before expanding to FP32.
+    let bits = (f32::from_bits((peak as u32) << 16) / 448.).to_bits();
+    let scale = f32::from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000);
+    if scale == 0. {
+        dst.fill(0);
+        return scale;
+    }
+    for (out, v) in dst.iter_mut().zip(values()) {
+        *out = e4m3(f32::from_bits((v as u32) << 16) / scale);
+    }
+    scale
+}
+
+/// Concatenate sibling projections in checkpoint order supplied by the caller.
+/// Return one CUDA allocation holding E4M3 bytes followed by FP32 row scales.
+///
+/// # Safety
+/// Supply a live checkpoint and n valid C names. Release with weights_free.
+#[no_mangle]
+pub unsafe extern "C" fn weights_fp8(
+    handle: *const c_void,
+    names: *const *const c_char,
+    n: usize,
+    rows: usize,
+    cols: usize,
+) -> *mut c_void {
+    let w = &*handle.cast::<Checkpoint>();
+    if cols == 0 || cols % 4 != 0 {
+        return ptr::null_mut();
+    }
+    let Some(size) = cols.checked_add(4).and_then(|r| r.checked_mul(rows)) else {
+        return ptr::null_mut();
+    };
+    let mut bytes = vec![0u8; size];
+    let (q, scales) = bytes.split_at_mut(rows * cols);
+    let mut row = 0;
+    for &name in slice::from_raw_parts(names, n) {
+        let Ok(name) = CStr::from_ptr(name).to_str() else {
+            return ptr::null_mut();
+        };
+        let Some(t) = w.metadata.info(name) else {
+            return ptr::null_mut();
+        };
+        if t.dtype != Dtype::BF16
+            || t.shape.len() != 2
+            || t.shape[1] != cols
+            || t.shape[0] > rows - row
+        {
+            return ptr::null_mut();
+        }
+        let (a, b) = t.data_offsets;
+        for src in w.file[w.start + a..w.start + b].chunks_exact(2 * cols) {
+            let scale = quantize_row(src, &mut q[row * cols..(row + 1) * cols]);
+            scales[row * 4..row * 4 + 4].copy_from_slice(&scale.to_le_bytes());
+            row += 1;
+        }
+    }
+    if row != rows {
+        return ptr::null_mut();
+    }
+    upload(&bytes)
 }

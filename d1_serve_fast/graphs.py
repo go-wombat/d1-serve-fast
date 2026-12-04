@@ -88,7 +88,7 @@ class GraphPath:
         self.prompt = sys.modules[package + '.prompt']
         self.slots = sys.modules[package + '.slots']
         self.text_rows = text_rows
-        self.native_scores = None
+        self.native_text = None
         self.head = model.get_output_embeddings().weight
         self.pad = self.engine.tokenizer.pad_token_id or 0
         positions = torch.arange(self.buckets[-1], device=self.device)[None]
@@ -263,7 +263,12 @@ class GraphPath:
         """Rows packed back to back in one replay; `at`: (row, position in the row) of each slot, in order."""
         length = self.bucket(sum(map(len, rows)))
         graph, _, _, _, _, out = self.graphs.get(length) or self.capture(length)
-        self.inputs[length].copy(rows, at, self.pad, self.text_rows)
+        inputs = self.inputs[length]
+        if self.native_text is None:
+            inputs.copy(rows, at, self.pad, self.text_rows)
+        else:
+            self.native_text.pack(inputs, rows, at, self.pad)
+            inputs.device.copy_(inputs.host)
         graph.replay()
         self.replays += 1
         return out[:len(at)].clone()
@@ -296,7 +301,7 @@ class GraphPath:
         calibration = self.engine.calibration
         temperatures = [calibration.temperature(q) if t and calibration is not None else 1.0
                         for q, t in zip(qs, tempered)]
-        scorer = self.native_scores or self.text_rows
+        scorer = self.native_text or self.text_rows
         if scorer is not None:
             return scorer.readouts(logits, logz.forms, temperatures)
         scores = logits[:, logz.forms].max(-1).astype(np.float64)

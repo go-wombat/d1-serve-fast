@@ -1,10 +1,10 @@
 # d1 desktop Rust experiment
 
-## Standalone text inference on SM120
+## Standalone text and image inference on SM120
 
-`d1-text` serves text over HTTP or JSON lines. The process uses Rust and CUDA throughout, including the health check. It requires neither Python nor PyTorch. It reads LiquidAI/d1-2B weights, tokenizer, configuration and calibration from the checkpoint directory. Keep that directory immutable while loading. The binary needs the NVIDIA driver, CUDA 13 runtime and system libraries.
+`d1-text` serves text and images over HTTP or JSON lines. The process uses Rust and CUDA throughout, including the health check. It requires neither Python nor PyTorch. It reads LiquidAI/d1-2B weights, tokenizer, configuration and calibration from the checkpoint directory. Keep that directory immutable while loading. The binary needs the NVIDIA driver, CUDA 13 runtime, cuBLAS 13 (including cuBLASLt) and system libraries.
 
-Build with Rust 1.88, CUDA 13 nvcc on PATH and [CUTLASS 4.3.3](https://github.com/NVIDIA/cutlass/tree/v4.3.3). Run from the repository root.
+Build with Rust 1.88, CUDA 13 nvcc on PATH, matching cuBLAS headers and [CUTLASS 4.3.3](https://github.com/NVIDIA/cutlass/tree/v4.3.3). Run from the repository root.
 
 ```sh
 export CUTLASS=/path/to/cutlass-4.3.3
@@ -48,9 +48,30 @@ For example, POST this body to extract an amount and a date.
 
 Extraction keeps the source text when normalization returns null. Units are labels. No conversion is performed. Locale heuristics can differ from the checkpoint parser. Whole numbers must fit a signed or unsigned 64-bit integer. Fractional values use double precision.
 
-For an estimate, add `"range": [0, 40], "step": 1` to a number question. The worker scores up to 128 evenly spaced values and returns the median and calibrated 10th and 90th percentiles. Omitting the step uses 128 values. Media still requires the original worker.
+For an estimate, add `"range": [0, 40], "step": 1` to a number question. The worker scores up to 128 evenly spaced values and returns the median and calibrated 10th and 90th percentiles. Omitting the step uses 128 values.
 
 Each question set shares the state prefix. The checkpoint sets the number of questions per set. Each set must fit 8,192 tokens including prompt formatting and 262,144 output logits. Tiled attention streams keys. The GPU workspace grows on demand and stays allocated for reuse.
+
+### Images
+
+Add an `images` array to the same request. Supply JPEG, PNG or WebP as data URLs or objects with `content_type` and `base64`. The worker decodes in memory, applies EXIF orientation, caps RGB area at 1,638,400 pixels before grid rounding and aligns dimensions to 32 pixels. Inputs above 64 megapixels or a 200:1 aspect ratio are rejected. Resampling and decoder rounding can differ from Pillow and torchvision.
+
+```json
+{
+  "images": ["data:image/png;base64,<encoded bytes>"],
+  "questions": {
+    "color": {
+      "type": "choice",
+      "instructions": "What color is the background?",
+      "criteria": {"blue": "Blue", "white": "White"}
+    }
+  }
+}
+```
+
+The first image loads the BF16 vision weights from the same checkpoint. CUDA normalizes RGB, packs patches, runs the 14 vision layers and projects each 2×2 block into one language embedding. Image requests replay the language graph after those rows have been filled. Text-only graphs still include the embedding lookup. The worker retains vision weights and reuses scratch memory. Keep the checkpoint available throughout the process lifetime.
+
+Multiple images can share a request within the context limit. The native worker supports the question types listed above. Span extraction reads the text state. Image coordinates (`box`, `boxes`), audio and video are unsupported.
 
 ### Existing Docker service
 
@@ -62,6 +83,28 @@ docker compose -f compose.yaml -f /path/to/rust/compose.native.yaml up -d --no-b
 ```
 
 ### HTTP results on RTX PRO 2000
+
+#### Native image worker
+
+All five choices and token counts matched the Python worker on three synthetic images. The largest absolute difference in winning confidence was 0.00146. A separate two-image request identified both colors in order. A packed pass kept four different images separate. These are functional checks on simple colors and shapes.
+
+| Input | Tokens | Native HTTP median |
+|---|---:|---:|
+| PNG, 256×256 | 104 | 10.60 ms |
+| JPEG, 351×233 | 145 | 14.85 ms |
+| WebP, 320×192 with text | 153 | 14.79 ms |
+
+Each median covers five warm sequential requests over loopback HTTP with keep-alive. The first PNG took 274 ms including lazy vision loading. The Python PNG median was 60.96 ms during a session with compiler activity. The other Python timing runs did not finish. These numbers do not establish a general speedup.
+
+| Process snapshot | Host PSS | GPU memory |
+|---|---:|---:|
+| Native after text, before first image | 403 MiB | 2,246 MiB |
+| Native after small images | 521 MiB | 2,668 MiB |
+| Python after image requests and compilation | 3,035 MiB | 3,782 MiB |
+
+The native binary now links cuBLAS even for text. The following earlier measurements predate image support.
+
+#### Earlier text worker
 
 The classification build took **7.270 ms** median over 108 warm loopback HTTP requests with keep-alive. All 116 binary decisions matched the Python reference at 0.5. The largest absolute probability difference was 0.02625. Five additional requests matched decisions and token counts, including mixed questions and multiple selections. Two batches of four preserved the decisions.
 

@@ -81,7 +81,9 @@ __global__ void rotate(B *x, const B *qg, const B *kg, const int *ids, bool slid
 
 // Each query tile streams keys in chunks of at most 256. Keep a running
 // maximum, denominator and weighted values across chunks.
-__global__ void attend(const B *x, const int *ids, bool sliding, B *out) {
+template <bool Vision = false>
+__global__ void attend(const B *x, const int *ids, bool sliding, B *out, int valid = 0) {
+    constexpr int dim = Vision ? 64 : 128, stride = Vision ? 2048 : 3088;
     using namespace nvcuda::wmma;
     extern __shared__ __align__(32) unsigned char storage[];
     __shared__ float peak[16], sum[16], rescale[16];
@@ -89,13 +91,14 @@ __global__ void attend(const B *x, const int *ids, bool sliding, B *out) {
     int m = gridDim.x * 16, width = min(m, 256), base = blockIdx.x * 16, h = blockIdx.y;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     B *prob = reinterpret_cast<B *>(scores + 16 * max(width, 64));
-    const B *q = x + base * 3088 + h * 128, *k = x + 2048 + (h / 4) * 128;
-    float acc[2][8] = {};
+    const B *q = x + base * stride + h * dim, *k = x + 16 * dim + (h / (Vision ? 2 : 4)) * dim;
+    float acc[dim / 64][8] = {};
     if (threadIdx.x < 16) {
         peak[threadIdx.x] = -INFINITY;
         sum[threadIdx.x] = 0;
     }
-    int first = ids[1 + 4 * base + 1], last = ids[1 + 4 * (base + 15) + 2];
+    int first = Vision ? 0 : ids[1 + 4 * base + 1],
+        last = Vision ? valid : ids[1 + 4 * (base + 15) + 2];
     if (sliding) {
         first = max(first, base - 255);
         last = min(last, base + 16);
@@ -105,11 +108,11 @@ __global__ void attend(const B *x, const int *ids, bool sliding, B *out) {
         for (int key = warp * 16; key < span; key += 64) {
             fragment<accumulator, 16, 16, 16, float> dot;
             fill_fragment(dot, 0.f);
-            for (int j = 0; j < 128; j += 16) {
+            for (int j = 0; j < dim; j += 16) {
                 fragment<matrix_a, 16, 16, 16, B, row_major> a;
                 fragment<matrix_b, 16, 16, 16, B, col_major> b;
-                load_matrix_sync(a, q + j, 3088);
-                load_matrix_sync(b, k + (offset + key) * 3088 + j, 3088);
+                load_matrix_sync(a, q + j, stride);
+                load_matrix_sync(b, k + (offset + key) * stride + j, stride);
                 mma_sync(dot, a, b, dot);
             }
             store_matrix_sync(scores + key, dot, width, mem_row_major);
@@ -117,14 +120,16 @@ __global__ void attend(const B *x, const int *ids, bool sliding, B *out) {
         __syncthreads();
         for (int i = warp; i < 16; i += 4) {
             int r = base + i;
-            const int *meta = ids + 1 + 4 * r;
+            const int *meta = Vision ? nullptr : ids + 1 + 4 * r;
             float high = peak[i];
             for (int j = lane; j < span; j += 32) {
-                int key = offset + j, other = ids[1 + 4 * key + 3];
-                bool visible =
-                    key >= meta[1] && key < meta[2] &&
-                    (sliding ? key <= r && key > r - 256 : !meta[3] || !other || meta[3] == other);
-                float v = visible ? scores[i * width + j] * 0.08838834764831845f : -INFINITY;
+                int key = offset + j, other = Vision ? 0 : ids[1 + 4 * key + 3];
+                bool visible = Vision ? key < valid
+                                      : key >= meta[1] && key < meta[2] &&
+                                            (sliding ? key <= r && key > r - 256
+                                                     : !meta[3] || !other || meta[3] == other);
+                float v = visible ? scores[i * width + j] * (Vision ? 0.125f : 0.08838834764831845f)
+                                  : -INFINITY;
                 scores[i * width + j] = v;
                 high = fmaxf(high, v);
             }
@@ -146,7 +151,7 @@ __global__ void attend(const B *x, const int *ids, bool sliding, B *out) {
         }
         __syncthreads();
         float *tile = scores + warp * 256;
-        for (int part = 0; part < 2; ++part) {
+        for (int part = 0; part < dim / 64; ++part) {
             int col = warp * 16 + part * 64;
             fragment<accumulator, 16, 16, 16, float> value;
             fill_fragment(value, 0.f);
@@ -154,7 +159,7 @@ __global__ void attend(const B *x, const int *ids, bool sliding, B *out) {
                 fragment<matrix_a, 16, 16, 16, B, row_major> a;
                 fragment<matrix_b, 16, 16, 16, B, row_major> b;
                 load_matrix_sync(a, prob + j, width);
-                load_matrix_sync(b, k + 512 + (offset + j) * 3088 + col, 3088);
+                load_matrix_sync(b, k + 512 + (offset + j) * stride + col, stride);
                 mma_sync(value, a, b, value);
             }
             store_matrix_sync(tile, value, 16, mem_row_major);
@@ -168,12 +173,13 @@ __global__ void attend(const B *x, const int *ids, bool sliding, B *out) {
         }
         __syncthreads();
     }
-    for (int part = 0; part < 2; ++part)
+    for (int part = 0; part < dim / 64; ++part)
         for (int j = 0; j < 8; ++j) {
             int i = lane + 32 * j, r = base + i / 16;
-            float gate = 1.f / (1.f + expf(-float(x[r * 3088 + 3072 + h])));
-            out[r * 2048 + h * 128 + warp * 16 + part * 64 + i % 16] =
-                float(B(acc[part][j] / sum[i / 16])) * gate;
+            float gate = Vision ? 1.f : 1.f / (1.f + expf(-float(x[r * stride + 3072 + h])));
+            if (!Vision || r < valid)
+                out[r * (16 * dim) + h * dim + warp * 16 + part * 64 + i % 16] =
+                    float(B(acc[part][j] / sum[i / 16])) * gate;
         }
 }
 
@@ -188,14 +194,15 @@ __global__ void readout(int m, const B *h, const B *g, const B *table, const int
         float ss = 0, ws = 0;
         for (int j = threadIdx.x; j < 2048; j += 256) {
             ss += float(last[j]) * float(last[j]);
-            if (pointer) ws += float(w[j]) * float(w[j]);
+            if (pointer)
+                ws += float(w[j]) * float(w[j]);
         }
         float inv = rsqrtf(sum256(ss) / 2048.f + 1.e-5f);
         __syncthreads();
         float winv = pointer ? rsqrtf(sum256(ws) / 2048.f + 1.e-5f) : 1.f;
         float dot = 0;
         for (int j = threadIdx.x; j < 2048; j += 256) {
-            float key = pointer ? float(B(float(w[j])*winv*float(g[j]))) : float(w[j]);
+            float key = pointer ? float(B(float(w[j]) * winv * float(g[j]))) : float(w[j]);
             dot += float(B(float(last[j]) * inv * float(g[j]))) * key;
         }
         __syncthreads();
@@ -219,7 +226,7 @@ void text_conv(int m, const B *x, const B *w, const int *ids, B *out, cudaStream
 void text_attention(int m, B *x, const B *qg, const B *kg, const int *ids, int sliding, B *out,
                     cudaStream_t s) {
     rotate<<<dim3(m, 5), 128, 0, s>>>(x, qg, kg, ids, sliding);
-    attend<<<dim3(m / 16, 16), 128, 16 * (4 * max(min(m, 256), 64) + 2 * min(m, 256)), s>>>(
+    attend<false><<<dim3(m / 16, 16), 128, 16 * (4 * max(min(m, 256), 64) + 2 * min(m, 256)), s>>>(
         x, ids, sliding, out);
 }
 void text_swiglu(int m, const unsigned *x, unsigned short *q, float *scales, cudaStream_t s) {
@@ -230,3 +237,5 @@ void text_readout(int n, const B *h, const B *g, const B *table, const int *ids,
     readout<<<64, 256, 0, s>>>(n, h, g, table, ids, out);
 }
 }
+
+#include "vision.cu"

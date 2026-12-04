@@ -12,6 +12,7 @@ fn main() {
     let mut sources = vec!["projections.cu"];
     if env::var_os("CARGO_FEATURE_NATIVE").is_some() {
         sources.push("text.cu");
+        println!("cargo:rerun-if-changed=vision.cu");
     }
     for source in sources {
         let obj = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{source}.o"));
@@ -33,6 +34,9 @@ fn main() {
             .expect("CUDA 13 nvcc");
         assert!(status.success(), "CUDA compilation failed");
         println!("cargo:rustc-link-arg={}", obj.display());
+    }
+    if env::var_os("CARGO_FEATURE_NATIVE").is_some() {
+        println!("cargo:rustc-link-arg=-l:libcublas.so.13");
     }
     println!("cargo:rustc-link-arg=-l:libcudart.so.13");
     println!("cargo:rustc-link-arg=-lstdc++");

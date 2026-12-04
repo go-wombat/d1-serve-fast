@@ -92,7 +92,7 @@ fn serve(
                 reply(
                     req,
                     200,
-                    json!({"status":"ok","model":"d1","precision":"FP8","engine":"rust","max_tokens":MAX,"max_batch":4,"question_types":["noul","choice","score","text","number","date"]}),
+                    json!({"status":"ok","model":"d1","precision":"FP8","engine":"rust","max_tokens":MAX,"max_batch":4,"image_formats":["jpeg","png","webp"],"question_types":["noul","choice","score","text","number","date"]}),
                     None,
                 );
             } else if req.method() != &Method::Post

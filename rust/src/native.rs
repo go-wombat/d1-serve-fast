@@ -1,4 +1,5 @@
 //! Packed d1-2B text inference. One stream owns the shared workspace.
+mod vision;
 use crate::{gpu, projections};
 use gpu::{cudaMalloc, cudaMemcpyAsync, cudaStreamSynchronize};
 use serde_json::Value;
@@ -9,6 +10,7 @@ use std::{
     path::Path,
     ptr::null_mut,
 };
+pub use vision::Picture;
 type P = *mut c_void;
 pub const MAX: usize = 8192;
 pub const MAX_LOGITS: usize = 262144;
@@ -53,7 +55,10 @@ impl Drop for File {
 }
 impl File {
     fn tensor(&self, name: &str, shape: &[usize]) -> Device {
-        let key = CString::new(format!("model.language_model.{name}.weight")).unwrap();
+        self.named(&format!("model.language_model.{name}.weight"), shape)
+    }
+    fn named(&self, name: &str, shape: &[usize]) -> Device {
+        let key = CString::new(name).unwrap();
         let p = unsafe { gpu::weights_upload(self.0, key.as_ptr(), shape.as_ptr(), shape.len()) };
         assert!(!p.is_null(), "cannot load {name}");
         Device(p)
@@ -145,7 +150,9 @@ impl Block {
 // Every captured graph refers to these same allocations. Requests run serially.
 pub struct Engine {
     stream: P,
-    graphs: HashMap<i32, P>,
+    graphs: HashMap<(i32, bool), P>,
+    path: CString,
+    vision: Option<vision::Vision>,
     table: Device,
     norm: Device,
     layers: Vec<Block>,
@@ -166,6 +173,7 @@ impl Drop for Engine {
             for &g in self.graphs.values() {
                 cudaGraphExecDestroy(g);
             }
+            drop(self.vision.take());
             cudaStreamDestroy(self.stream);
         }
     }
@@ -202,6 +210,8 @@ impl Engine {
         Self {
             stream,
             graphs: HashMap::new(),
+            path,
+            vision: None,
             layers,
             table: f.tensor("embed_tokens", &[128000, 2048]),
             norm: f.tensor("embedding_norm", &[2048]),
@@ -216,7 +226,7 @@ impl Engine {
             logits: Device::new(MAX_LOGITS * 4),
         }
     }
-    unsafe fn forward(&self, m: i32) {
+    unsafe fn forward(&self, m: i32, embed: bool) {
         let s = self.stream;
         let (h, tmp, wide, q, sc) = (self.h.0, self.tmp.0, self.wide.0, self.q.0, self.scale.0);
         let convert = |x, gain| check(projections::quantize_rows(m, x, gain, 1e-5, q, sc, s));
@@ -236,7 +246,9 @@ impl Engine {
                 s,
             ));
         };
-        text_embed(m, self.ids.0, self.table.0, h, s);
+        if embed {
+            text_embed(m, self.ids.0, self.table.0, h, s);
+        }
         for l in &self.layers {
             convert(h, l.norms[0].0);
             mm(&l.input, wide);
@@ -265,15 +277,15 @@ impl Engine {
             s,
         );
     }
-    unsafe fn capture(&self, m: i32) -> P {
+    unsafe fn capture(&self, m: i32, embed: bool) -> P {
         let s = self.stream;
         // Initialize CUTLASS and CUDA modules before the first capture.
         if self.graphs.is_empty() {
-            self.forward(m);
+            self.forward(m, true);
             check(cudaStreamSynchronize(s));
         }
         check(cudaStreamBeginCapture(s, 0));
-        self.forward(m);
+        self.forward(m, embed);
         let (mut graph, mut exec) = (null_mut(), null_mut());
         check(cudaStreamEndCapture(s, &mut graph));
         check(cudaGraphInstantiate(&mut exec, graph, 0));
@@ -347,11 +359,28 @@ impl Engine {
                 1,
                 self.stream,
             ));
-            if !self.graphs.contains_key(&m) {
-                let g = self.capture(m);
-                self.graphs.insert(m, g);
+            // Text-only graphs retain their fused launch path. Image graphs start
+            // after embedding so replay cannot overwrite projected image rows.
+            let embed = seqs.iter().all(|s| s.pictures.is_empty());
+            let key = (m, embed);
+            if !self.graphs.contains_key(&key) {
+                let g = self.capture(m, embed);
+                self.graphs.insert(key, g);
             }
-            check(cudaGraphLaunch(self.graphs[&m], self.stream));
+            if !embed {
+                text_embed(m, self.ids.0, self.table.0, self.h.0, self.stream);
+                let mut base = 0;
+                for seq in seqs {
+                    for (row, picture) in &seq.pictures {
+                        let tower = self.vision.get_or_insert_with(|| {
+                            vision::Vision::load(&self.path, self.stream, picture.tokens() * 4)
+                        });
+                        tower.encode(picture, self.h.0.byte_add((base + row) * 2048 * 2));
+                    }
+                    base += seq.tokens.len();
+                }
+            }
+            check(cudaGraphLaunch(self.graphs[&key], self.stream));
             check(cudaMemcpyAsync(
                 logits.as_mut_ptr().cast(),
                 self.logits.0,
@@ -369,6 +398,7 @@ impl Engine {
 /// a hidden row and either a vocabulary ID or a complemented local state row.
 #[derive(Default)]
 pub struct Sequence {
+    pub pictures: Vec<(usize, std::sync::Arc<Picture>)>,
     pub tokens: Vec<[u32; 2]>,
     pub reads: Vec<[u32; 2]>,
 }

@@ -1,4 +1,4 @@
-use d1_rows::native::{Sequence, MAX, MAX_LOGITS};
+use d1_rows::native::{Picture, Sequence, MAX, MAX_LOGITS};
 use serde_json::{json, Map, Value};
 use std::{fs, path::Path};
 use tokenizers::Tokenizer;
@@ -321,12 +321,14 @@ impl Prompt {
 
     pub fn prepare(&self, line: &str) -> Result<Request> {
         let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
-        if ["images", "audio"]
-            .iter()
-            .any(|k| !v[k].is_null() && !v[k].as_array().is_some_and(Vec::is_empty))
-        {
-            return Err("Media requires the multimodal engine".into());
+        if !v["audio"].is_null() && !v["audio"].as_array().is_some_and(Vec::is_empty) {
+            return Err("Audio is not supported".into());
         }
+        let images = match &v["images"] {
+            Value::Null => &[][..],
+            Value::Array(items) => items.as_slice(),
+            _ => return Err("Expected an images array".into()),
+        };
         let qs = v["questions"]
             .as_object()
             .filter(|v| !v.is_empty())
@@ -337,6 +339,19 @@ impl Prompt {
             "QUESTION:\n"
         };
         let mut prefix = "<|startoftext|><|im_start|>user\n".to_owned();
+        let mut pictures = vec![];
+        let mut total = 0;
+        for item in images {
+            let picture = std::sync::Arc::new(Picture::decode(item)?);
+            total += picture.tokens() + 2;
+            if total > MAX {
+                return Err("Images exceed context size".into());
+            }
+            prefix.push_str("<|vision_start|>");
+            prefix.push_str(&"<|image|>".repeat(picture.tokens()));
+            prefix.push_str("<|vision_end|>");
+            pictures.push(picture);
+        }
         let state_start = prefix.len();
         let mut positions = vec![(0, 0, 0)];
         let extract = qs
@@ -401,6 +416,22 @@ impl Prompt {
                         (i % self.set_size + 1) as u32
                     },
                 ]);
+            }
+            if first && !pictures.is_empty() {
+                let ids = enc.get_ids();
+                let mut pos = 0;
+                for picture in &pictures {
+                    pos += ids[pos..]
+                        .iter()
+                        .position(|&id| id == 125030)
+                        .ok_or("Missing image placeholder")?;
+                    let end = pos + picture.tokens();
+                    if end > shared || ids[pos..end].iter().any(|&id| id != 125030) {
+                        return Err("Invalid image placeholder layout".into());
+                    }
+                    seq.pictures.push((pos, picture.clone()));
+                    pos = end;
+                }
             }
             let offsets = enc.get_offsets();
             if i == 0 && extract {

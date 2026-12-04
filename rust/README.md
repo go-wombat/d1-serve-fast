@@ -143,7 +143,19 @@ After adding extraction, a synthetic invoice matched the Python worker on four v
 
 The Rust worker matched the reference on invoice fields, offsets, missing date and payment decision. Nested JSON also matched, including an escaped quote and the path `/invoices/0/a~1b~0c`. Confidence values differed. The process used 252 MiB host PSS and 2,246 MiB GPU memory during these short requests.
 
-Two of three range estimates matched the reference median and interval after applying inverse calibration to the raw distribution. For the 128-value percentage grid, Python returned 21.26 with interval [0, 47.24] and Rust returned 14.17 with interval [0, 46.46]. Both missed the stated 30 percent. All 165 input IDs and 295 readout positions and token IDs matched. The numerical difference remains open.
+The three-question fixture says that three of ten seats are occupied (30%). The temperature and coarse fraction estimates agreed across runs. The percentage question used 128 evenly spaced values from 0 through 100.
+
+| RTX PRO 2000 FP8 run | Calibrated median (%) | Interval (%) |
+|---|---:|---:|
+| Archived Python HTTP response | 21.26 | 0–47.24 |
+| Reconstructed Python, torch.compile | 14.17 | 0–47.24 |
+| Native Rust and CUDA | 14.17 | 0–46.46 |
+
+All 165 input IDs and 295 readout entries matched. Replaying each current score vector through both readers gave identical answers and intervals. Calibration maps the median to a cumulative probability of 0.3075. Both current runs cross it at index 18 (14.17%). The archived response has no saved scores, so the reason it selected index 27 remains unresolved.
+
+The first projection had identical FP8 input bytes. Eight of 165 row scales differed by at most 1.52e-7 relative, and two of 1,013,760 BF16 outputs differed. After the first convolution, Inductor takes the row maximum in FP32 before storing BF16 values. Native CUDA takes the maximum from the stored BF16 values. We measured differences in 4,991 of 337,920 FP8 inputs to the next projection across the two runs. Recomputing the scale before rounding on the captured native convolution inputs reduced that mismatch to one byte.
+
+Replacing only the second projection’s FP8 inputs and scales in the compiled Python run with the native tensors moved its median from 14.17% to 23.62%. This demonstrates sensitivity to intermediate rounding on this fixture. It does not establish which implementation is more accurate overall. The serving kernels are unchanged.
 
 ### Earlier single-question CLI baseline (511-token limit, commit 19333f9)
 

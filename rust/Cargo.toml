@@ -1,0 +1,11 @@
+[package]
+name = "d1_rows"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+memmap2 = "0.9"
+safetensors = { version = "0.6", default-features = false, features = ["std"] }

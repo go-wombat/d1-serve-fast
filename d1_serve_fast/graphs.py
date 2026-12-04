@@ -46,7 +46,7 @@ class _PackedInputs:
         ids, pos, slots = self.device[:size].view(torch.long).split([length, length, max_slots])
         self.views = ids[None], self.device[size:].view(torch.int32), pos[None], slots
 
-    def copy(self, rows, at, pad):
+    def copy(self, rows, at, pad, text_rows=None):
         self.ends.fill(len(self.ids))
         self.ends[0] = 0
         start = 0
@@ -61,12 +61,15 @@ class _PackedInputs:
         self.slots.fill(0)
         for i, (row, position) in enumerate(at):
             self.slots[i] = self.ends[row] + position
+        if text_rows is not None:
+            text_rows.stage(self.ids)
+            self.ids[:] = self.sequence
         self.device.copy_(self.host)
 
 
 class GraphPath:
     def __init__(self, model, torch, buckets=(64, 128, 256, 384, 512, 640, 768, 896, 1024), lone_max: int = 512,
-                 max_rows: int = 4, compile: bool = True):
+                 max_rows: int = 4, compile: bool = True, text_rows=None):
         self.torch, self.model, self.engine = torch, model, model.engine
         self.lm = model.model.language_model
         cfg = self.lm.config
@@ -84,6 +87,7 @@ class GraphPath:
         self.rotate = sys.modules[package + '.modeling_lfm3'].apply_rotary_pos_emb
         self.prompt = sys.modules[package + '.prompt']
         self.slots = sys.modules[package + '.slots']
+        self.text_rows = text_rows
         self.head = model.get_output_embeddings().weight
         self.pad = self.engine.tokenizer.pad_token_id or 0
         positions = torch.arange(self.buckets[-1], device=self.device)[None]
@@ -207,7 +211,8 @@ class GraphPath:
 
     def forward(self, ids, cu, pos, slots):
         length = ids.shape[1]
-        h = self.lm.embed_tokens(ids)
+        h = (self.lm.embed_tokens(ids) if self.text_rows is None
+             else self.torch.nn.functional.embedding(ids, self.text_rows.device_rows))
         for layer, kind in zip(self.lm.layers, self.kinds):
             x = layer.operator_norm(h)
             y = (self._attention(layer.self_attn, x, kind, cu, pos[0], length) if layer.is_attention_layer
@@ -228,7 +233,7 @@ class GraphPath:
         if self.pool is None:
             self.pool = torch.cuda.graph_pool_handle()
         inputs = self.inputs[length] = _PackedInputs(torch, self.device, length, self.max_rows, self.max_slots)
-        inputs.copy([[self.pad] * (length - 1)], [], self.pad)
+        inputs.copy([[self.pad] * (length - 1)], [], self.pad, self.text_rows)
         ids, cu, pos, slots = inputs.views
         torch._dynamo.mark_dynamic(ids, 1)
         torch._dynamo.mark_dynamic(pos, 1)
@@ -257,7 +262,7 @@ class GraphPath:
         """Rows packed back to back in one replay; `at`: (row, position in the row) of each slot, in order."""
         length = self.bucket(sum(map(len, rows)))
         graph, _, _, _, _, out = self.graphs.get(length) or self.capture(length)
-        self.inputs[length].copy(rows, at, self.pad)
+        self.inputs[length].copy(rows, at, self.pad, self.text_rows)
         graph.replay()
         self.replays += 1
         return out[:len(at)].clone()
@@ -286,10 +291,13 @@ class GraphPath:
         if not isinstance(logz, _OptionScores):
             return self.old_readouts(qs, logz, tempered)
         # Match the checkpoint's float64 calibration and reduction order.
-        scores = logz.logits.cpu().numpy()[:, logz.forms].max(-1).astype(np.float64)
+        logits = logz.logits.contiguous().cpu().numpy()
         calibration = self.engine.calibration
         temperatures = [calibration.temperature(q) if t and calibration is not None else 1.0
                         for q, t in zip(qs, tempered)]
+        if self.text_rows is not None:
+            return self.text_rows.readouts(logits, logz.forms, temperatures)
+        scores = logits[:, logz.forms].max(-1).astype(np.float64)
         scores /= np.asarray(temperatures)[:, None]
         exps = np.exp(scores - scores.max(-1, keepdims=True))
         return (exps / exps.sum(-1, keepdims=True)).tolist()
@@ -298,8 +306,11 @@ class GraphPath:
         # Keep only the most recent small option set. Preserve the original sorted projection order.
         if self.option_table is not table:
             ordered = sorted(table[0])
-            index = self.torch.tensor(ordered, dtype=self.torch.long, device=self.device)
-            self.option_weights = self.head[index]
+            if self.text_rows is None:
+                index = self.torch.tensor(ordered, dtype=self.torch.long, device=self.device)
+                self.option_weights = self.head[index]
+            else:
+                self.option_weights = self.text_rows.select(ordered)
             self.option_forms = np.searchsorted(ordered, table[2])[table[1]]
             self.option_table = table
         logits = self.torch.nn.functional.linear(hidden, self.option_weights).float()
@@ -313,6 +324,8 @@ class GraphPath:
             if len(table[0]) <= 256 and all(t is table for t in tables):
                 hidden = self._packed([seqs[b][2] for b in batch], [(s[0], s[3]) for s in slots])
                 return self._compact(hidden, table), None
+        if self.text_rows is not None:
+            raise ValueError('Mapped rows require short text and a shared compact option table')
         tokens = sorted({t for s in slots if not isinstance(s[2], self.prompt.Position)
                          for t in self.prompt.readout_table(self.engine.tokenizer, s[2])[0]})
         index = self.torch.tensor(tokens, dtype=self.torch.long, device=self.device)

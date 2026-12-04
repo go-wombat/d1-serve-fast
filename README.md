@@ -14,6 +14,8 @@ FP8, and its decisions stay about as close to the unquantized model as before.
   <img src="docs/speed-light.svg" width="820" alt="How many times faster than the checkpoint's engine with FP8, the server's own time: short text 8.1 times (57 to 7 ms), 829 tokens 2.4 times, 3,187 tokens 3.5 times, 12,568 tokens 3.0 times, a 1920 by 1080 picture 2.2 times.">
 </picture>
 
+See the [desktop Rust experiment](rust/README.md) for file-backed vocabulary rows, compact answer scoring and memory measurements.
+
 ## Speed
 
 How many times faster than the checkpoint's own engine on the same card:

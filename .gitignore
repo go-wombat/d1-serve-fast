@@ -5,3 +5,4 @@ __pycache__/
 data/long.json
 data/pictures/
 data/borderline_candidates.json
+/rust/target/

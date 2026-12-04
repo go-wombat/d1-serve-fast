@@ -201,7 +201,7 @@ def fp8_rowwise_works(torch) -> bool:
         return False
 
 
-def main():
+def main(text_experiment=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--checkpoint', type=Path, required=True)
     parser.add_argument('--host', default='127.0.0.1')
@@ -460,6 +460,11 @@ def main():
         graphs = GraphPath(model, torch, buckets=buckets, lone_max=args.graph_max_tokens, max_rows=args.max_batch,
                            compile=args.compile != 'none')
         graphs.install()
+
+    if text_experiment is not None:
+        if graphs is None:
+            raise ValueError('The text experiment requires CUDA graphs')
+        return text_experiment(model, graphs, args.checkpoint / 'model.safetensors')
 
     has_audio = hasattr(model.model, 'audio_encoder')  # d1-Omni-2B
 

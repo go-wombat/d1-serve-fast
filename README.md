@@ -23,9 +23,9 @@ How many times faster than the checkpoint's own engine on the same card:
 | Text, 12,000 words | **2.2×**<br><sub>178 → 80 ms</sub> | **2.2×**<br><sub>470 → 210 ms</sub> | **1.6×**<br><sub>722 → 450 ms</sub> | **3.4×**<br><sub>1,916 → 563.76 ms</sub> |
 | Picture, 1920×1080 | **2.4×**<br><sub>106 → 44 ms</sub> | **2.2×**<br><sub>134 → 62 ms</sub> | **1.6×**<br><sub>236 → 152 ms</sub> | **3.0×**<br><sub>334 → 111.9 ms</sub> |
 
-On the RTX PRO 2000 against the engine with FP8, as in the chart. All runs: [results/gpus.md](results/gpus.md).
+On the RTX PRO 2000 against the engine with FP8, as in the chart.
 
-How many times faster than [SGLang](docs/design.md#against-sglang) on the same RTX 4090, with the same weights:
+How many times faster than SGLang on the same RTX 4090, with the same weights:
 
 | | RTX 4090 |
 | --- | :---: |
@@ -33,15 +33,9 @@ How many times faster than [SGLang](docs/design.md#against-sglang) on the same R
 | Text, 750 words | **2.8×**<br><sub>36 → 13 ms</sub> |
 | 8 texts at once | **4.2×**<br><sub>85 → 20 ms</sub> |
 
-On a [Jetson Orin Nano](docs/design.md#jetson-orin-nano) (8 GB, JetPack 6), a thermal camera's 640×512 frame with a
-`box` question, how many times faster than the checkpoint's own engine:
+On the [Jetson Orin Nano 8 GB](docs/jetson.md), d1-2B runs **up to 3.8× faster** and uses **2.58 GB of memory**.
 
-| | BF16 | INT8 (`--quant int8`) |
-| --- | :---: | :---: |
-| Frame, 640×512 | **1.35×**<br><sub>399 → 295 ms</sub> | **1.88×**<br><sub>399 → 212 ms</sub> |
-| Crop, 384×384 | **1.37×**<br><sub>233 → 170 ms</sub> | **1.80×**<br><sub>233 → 129 ms</sub> |
-
-[d1-Omni-2B](docs/design.md#d1-omni-2b), how many times faster than its own engine on the same card:
+d1-Omni-2B, how many times faster than its own engine on the same card:
 
 | | RTX PRO 2000 |
 | --- | :---: |
@@ -68,26 +62,22 @@ On the RTX PRO 2000, `minimal` handles 32K tokens in **2.03 s with 742 MiB of VR
 D1_MEMORY=minimal docker compose -f docker/compose.yaml up -d --build
 ```
 
-## Decisions
+## Supported hardware
 
-Four synthetic sets in English, Dutch, French and Danish, scored for "does this contain personal or sensitive
-data?", compared with the unquantized BF16 model. A flip is a decision on the other side of 0.5.
+From a Jetson Orin Nano to a data center GPU. The engine automatically selects kernels for your GPU and adjusts memory use to fit the available VRAM.
 
-| Set | Before | d1-serve-fast |
-| --- | ---: | ---: |
-| 200 texts with and without personal data | 0 flips | 0 flips |
-| 1,050 borderline texts (a first name, an internal address, an order number, a condition without a name) | 31 | 25 (28 when sent four at once) |
-| 120 long documents, 600–6,000 tokens, around borderline sentences | 2 | 2 |
-| 88 pictures: ID cards, emails, invoices, medical notes, a configuration with secrets, charts, screens | 0 | 0 |
+| Hardware | Support |
+| --- | :---: |
+| NVIDIA GeForce RTX 30 / 40 / 50 series | ✅ |
+| NVIDIA RTX workstation GPUs, Ampere and newer | ✅ |
+| NVIDIA data center GPUs, including A40, A100 and H100 | ✅ |
+| NVIDIA Jetson Orin Nano | ✅ |
 
-Every flip lies where BF16 itself gives 0.45–0.55. The sets, their generators and the scored runs are in
-[data/](data), [bench/](bench) and [results/runs/](results/runs).
+For **desktops and servers**, use Linux, Docker Compose with GPU support and an NVIDIA driver compatible with CUDA 13.
 
-d1-Omni-2B against its own engine: 62 spoken clips in six languages, 0 flips (also four at once); the 200 texts with
-the question spoken, 0; the 200 texts, 0; the borderline set, 43, all where its engine gives 0.495–0.551
-([results/d1-omni-2b](results/d1-omni-2b)).
+For **Jetson Orin Nano**, follow the [JetPack 6 Docker guide](docs/jetson.md#quick-start).
 
-On [Typed Decisions](results/typed-decisions.md), d1-2B in FP8 matched the reference label on 1,250 of 2,000 decisions (62.5%).
+Short text requests use as little as **246 MiB of VRAM**. See [GPU memory](#gpu-memory) for speed and memory use in each mode.
 
 ## Quick start
 
@@ -253,20 +243,12 @@ D1_MEMORY=balanced D1_MAX_TOKENS=32768 docker compose -f docker/compose.yaml up 
 
 ## How it works
 
-- Rust loads the checkpoint and runs [CUDA kernels selected for the GPU](rust/README.md#gpu-selection).
-- Projections that share an input run as one matrix multiplication.
-- The server batches requests automatically and replays CUDA graphs.
-- The last two layers can skip tokens that don't contribute to the answer.
-- The engine scores only the answer options it needs.
-- The vision and audio encoders load on first use.
-
-## Requirements and limits
-
-- Linux and an NVIDIA GPU with compute capability 8.0 or newer.
-- Desktop builds need a CUDA 13 compatible driver. For Jetson Orin, use JetPack 6 and the SM87 build.
-- Docker Compose with NVIDIA GPU support for the quick start.
-- Up to 128,000 tokens per question set, including the formatted prompt, subject to available GPU memory.
-- Up to four sequences per GPU pass. Larger request arrays are split automatically.
+- **Native Rust + CUDA.** No Python, no PyTorch, no intermediate inference framework.
+- **Hardware-aware kernels.** Automatically selects optimized CUDA kernels for your GPU.
+- **Fused operations.** Multiple projections sharing the same input run as a single matrix multiplication.
+- **Selective computation.** The final layers skip unnecessary tokens and score only the requested answer options.
+- **CUDA Graphs and automatic batching.** Less CPU overhead and better GPU utilization.
+- **Memory management.** Configurable weight offloading and on-demand loading of vision and audio encoders.
 
 ## License
 

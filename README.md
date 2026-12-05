@@ -9,7 +9,7 @@ Text, images, video and audio. Multiple decisions in a single forward pass. No P
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <img src="docs/speed-light.svg" width="820" alt="Speedup over TorchAO FP8 on RTX PRO 2000. Short text 9.0×, 829 tokens 2.6×, 3,187 tokens 3.5×, 12,568 tokens 3.4×, 1920×1080 picture 2.2×.">
+  <img src="docs/speed-light.svg" width="820" alt="Speedup over TorchAO FP8 on RTX PRO 2000. Short text 9.0×, 829 tokens 2.6×, 3,187 tokens 3.5×, 12,568 tokens 3.4×, 1920×1080 picture 3.0×.">
 </picture>
 
 ## Speed
@@ -21,7 +21,7 @@ How many times faster than the checkpoint's own engine on the same card:
 | Short text | **7.3×**<br><sub>22 → 3 ms</sub> | **4.7×**<br><sub>14 → 3 ms</sub> | **3.9×**<br><sub>35 → 9 ms</sub> | **9.0×**<br><sub>57 → 6.35 ms</sub> |
 | Text, 3,000 words | **2.2×**<br><sub>44 → 20 ms</sub> | **2.0×**<br><sub>92 → 45 ms</sub> | **1.6×**<br><sub>177 → 108 ms</sub> | **3.5×**<br><sub>402 → 113.64 ms</sub> |
 | Text, 12,000 words | **2.2×**<br><sub>178 → 80 ms</sub> | **2.2×**<br><sub>470 → 210 ms</sub> | **1.6×**<br><sub>722 → 450 ms</sub> | **3.4×**<br><sub>1,916 → 563.76 ms</sub> |
-| Picture, 1920×1080 | **2.4×**<br><sub>106 → 44 ms</sub> | **2.2×**<br><sub>134 → 62 ms</sub> | **1.6×**<br><sub>236 → 152 ms</sub> | **2.2×**<br><sub>334 → 152 ms</sub> |
+| Picture, 1920×1080 | **2.4×**<br><sub>106 → 44 ms</sub> | **2.2×**<br><sub>134 → 62 ms</sub> | **1.6×**<br><sub>236 → 152 ms</sub> | **3.0×**<br><sub>334 → 111.9 ms</sub> |
 
 On the RTX PRO 2000 against the engine with FP8, as in the chart. All runs: [results/gpus.md](results/gpus.md).
 

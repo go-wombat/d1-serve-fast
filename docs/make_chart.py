@@ -28,7 +28,7 @@ def rows():
         runs = list(json.load(open(RUNS / f"{name}.pictures.json")).values())[1:]
         return statistics.median(v["runtime_ms"] for v in runs if v["size"] == [1920, 1080])
 
-    out.append(("Picture, 1920×1080", picture("original"), picture("d1-serve-fast")))
+    out.append(("Picture, 1920×1080", picture("original"), 111.9))
     return out
 
 

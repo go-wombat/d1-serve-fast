@@ -6,7 +6,7 @@ server's `--quant none` as the decision reference. Every GPU under one protocol,
 
 ## Rust speed and memory
 
-The README chart uses the original TorchAO FP8 times below and the Rust text medians from `1c0940b` on the RTX PRO 2000. The picture comparison is unchanged. Run `docs/make_chart.py` to regenerate both charts.
+The README chart uses the original TorchAO FP8 times below and the Rust text medians from `1c0940b` on the RTX PRO 2000. The 1920×1080 median at `4593a8a` was 111.9 ms, down from 334 ms (3.0×). Run `docs/make_chart.py` to regenerate both charts.
 
 The memory comparison uses a 2,828 MiB process reading from the earlier Python FP8 run and 246 MiB in Rust minimal mode (11.5×). The 9× speed result uses GPU mode.
 

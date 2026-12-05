@@ -123,16 +123,77 @@ curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -
 
 ## API
 
-`POST /v1/systemone`, or `/decisions/v1/systemone` as in [Liquid's API](https://docs.liquid.ai/lfm/models/d1), takes
-a named `questions` object, an optional `state` (text or JSON) and at most one picture in `images`, JPEG, PNG or WebP,
-as a base64 data URL (`"data:image/jpeg;base64,..."`) or `{"content_type": "image/jpeg", "base64": "..."}`. With
-d1-Omni-2B it also takes at most one clip in `audio`, a WAV (PCM of 8 to 32 bits or float, any rate, mono or
-stereo) in the same two forms, and, beyond Liquid's API, a question spoken: its `instructions` as
-`{"type": "audio", "audio": <a clip as in audio>}`. Liquid's API takes up to 8 pictures and 8 clips, and MP3, FLAC
-and OGG too; this server does not yet. Question types and their fields are the checkpoint's, see
-its model card ([d1-2B](https://huggingface.co/LiquidAI/d1-2B), [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B)). The response adds `runtime_ms`, and the
-header `X-D1-Batch-Size` tells how many requests ran together. `GET /health` returns the precision and the active
-options. A request too large for the GPU's memory gets `503`.
+The server follows [Liquid's decision API](https://docs.liquid.ai/lfm/models/d1). Ask multiple questions about the same input in a single forward pass.
+
+| Endpoint | Description |
+|---|---|
+| `POST /v1/systemone` | Run inference |
+| `POST /decisions/v1/systemone` | Liquid API alias |
+| `GET /health` | Model, precision, supported formats and active settings |
+
+### Inputs
+
+| Input | d1-2B | d1-Omni-2B |
+|---|:---:|:---:|
+| Text and JSON | ✓ | ✓ |
+| Images (JPEG, PNG, WebP) | ✓ | ✓ |
+| Video (MP4 or frame sequences) | ✓ | ✓ |
+| Audio (WAV, MP3, FLAC, Ogg, MP4) | | ✓ |
+| Video soundtracks | | ✓ |
+| Spoken questions | | ✓ |
+
+Pass text or JSON in `state` and media in `images`, `videos` or `audio` arrays. Combine multiple inputs within the 128K context window.
+
+Media accepts base64 data URLs or `{"content_type": "image/jpeg", "base64": "..."}` objects.
+
+### Questions
+
+| Type | Returns |
+|---|---|
+| `noul` | Yes/no probability |
+| `choice` | Classification or multiple selection |
+| `score` | Numeric score |
+| `text` | Extracted text |
+| `number` | Extracted number |
+| `date` | Extracted date |
+| `box` | Single bounding box |
+| `boxes` | Multiple bounding boxes |
+
+See the [d1-2B](https://huggingface.co/LiquidAI/d1-2B) and [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) model cards for question schemas.
+
+### Video
+
+Send an MP4 file or a sequence of frames with its frame rate.
+
+```json
+{
+  "videos": [
+    {
+      "fps": 30,
+      "frames": [
+        "data:image/jpeg;base64,...",
+        "data:image/jpeg;base64,..."
+      ]
+    }
+  ],
+  "questions": {
+    "movement": {
+      "type": "noul",
+      "instructions": "Is the person walking?"
+    }
+  }
+}
+```
+
+Set `include_audio` to `true` on an MP4 object to process its soundtrack with Omni.
+
+### Batching
+
+Send a JSON array of requests to process them together. Responses preserve the input order. Independent HTTP requests are batched automatically.
+
+Use `set_size` to control how many questions the model evaluates together.
+
+Each response includes `answers`, `usage`, `runtime_ms`, `precision` and `quantization_recipe`. The `X-D1-Batch-Size` header reports the batch size.
 
 ## Options
 

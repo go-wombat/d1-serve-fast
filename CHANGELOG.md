@@ -1,5 +1,18 @@
 # Changelog
 
+## Rust + CUDA — 2026-12-05
+
+**Up to 9× faster. Up to 11.5× less VRAM.**
+
+We rewrote the d1-2B and d1-Omni-2B server in Rust and CUDA. No Python. No PyTorch.
+
+- **9× faster on short text** (57 → 6.35 ms) and **3× faster on Full HD images** (334 → 111.9 ms) on the RTX PRO 2000.
+- **As little as 246 MiB of VRAM.** The engine can stream weights from RAM automatically. In minimal mode, a 32K-token request takes 2.03 seconds and 742 MiB of VRAM.
+- **128K context** with faster long-document attention and prefix reuse across requests.
+- **Video input** from MP4 files or frame sequences. Omni also handles soundtracks, spoken questions, MP3, FLAC and Ogg.
+- **Automatic GPU tuning** from Jetson Orin Nano to Blackwell, with INT8, FP8 and BF16 kernels and optional NVFP4 on Blackwell.
+- **Request arrays** with answers in the original order, adaptive batching and per-request `set_size`.
+
 ## 0.1.9 — 2026-12-03
 
 - A box question's answers, all in its prompt's last 9 tokens, get the last two layers' shortcut too (the last 16

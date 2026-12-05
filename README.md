@@ -5,7 +5,7 @@ A fast Rust and CUDA inference server for [LiquidAI d1-2B](https://huggingface.c
 
 Text, images, video and audio. Multiple decisions in a single forward pass. No Python or PyTorch required.
 
-**Up to 10× faster. [Up to 11.5× less VRAM.](#gpu-memory)**
+**Up to 12× faster. [Up to 11.5× less VRAM.](#gpu-memory)**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
@@ -18,10 +18,10 @@ How many times faster than the checkpoint's own engine on the same card:
 
 | | H100 | RTX 4090 | A40 | RTX PRO 2000 |
 | --- | :---: | :---: | :---: | :---: |
-| Short text | **10.4×**<br><sub>21 → 2.0 ms</sub> | **6.2×**<br><sub>14 → 2.3 ms</sub> | **8.8×**<br><sub>35 → 4.0 ms</sub> | **9.0×**<br><sub>57 → 6.35 ms</sub> |
-| Text, 3,000 words | **2.6×**<br><sub>54 → 20.6 ms</sub> | **3.7×**<br><sub>92 → 25 ms</sub> | **2.9×**<br><sub>177 → 61.3 ms</sub> | **3.5×**<br><sub>402 → 113.64 ms</sub> |
-| Text, 12,000 words | **1.9×**<br><sub>234 → 123 ms</sub> | **3.5×**<br><sub>470 → 136 ms</sub> | **2.3×**<br><sub>722 → 316 ms</sub> | **3.4×**<br><sub>1,916 → 563.76 ms</sub> |
-| Picture, 1920×1080 | **5.0×**<br><sub>120 → 24.1 ms</sub> | **5.1×**<br><sub>134 → 26.2 ms</sub> | **3.6×**<br><sub>236 → 64.8 ms</sub> | **3.0×**<br><sub>334 → 111.9 ms</sub> |
+| Short text | **12.2×**<br><sub>23 → 1.9 ms</sub> | **6.2×**<br><sub>14 → 2.3 ms</sub> | **8.8×**<br><sub>35 → 4.0 ms</sub> | **9.0×**<br><sub>57 → 6.35 ms</sub> |
+| Text, 3,000 words | **2.5×**<br><sub>44 → 17.6 ms</sub> | **3.7×**<br><sub>92 → 25 ms</sub> | **2.9×**<br><sub>177 → 61.3 ms</sub> | **3.5×**<br><sub>402 → 113.64 ms</sub> |
+| Text, 12,000 words | **1.8×**<br><sub>178 → 101 ms</sub> | **3.5×**<br><sub>470 → 136 ms</sub> | **2.3×**<br><sub>722 → 316 ms</sub> | **3.4×**<br><sub>1,916 → 563.76 ms</sub> |
+| Picture, 1920×1080 | **5.8×**<br><sub>114 → 19.6 ms</sub> | **5.1×**<br><sub>134 → 26.2 ms</sub> | **3.6×**<br><sub>236 → 64.8 ms</sub> | **3.0×**<br><sub>334 → 111.9 ms</sub> |
 
 On the RTX PRO 2000 against the engine with FP8, as in the chart.
 

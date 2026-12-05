@@ -5,9 +5,11 @@ A fast Rust and CUDA inference server for [LiquidAI d1-2B](https://huggingface.c
 
 Text, images, video and audio. Multiple decisions in a single forward pass. No Python or PyTorch required.
 
+**Up to 9× faster. [Up to 11.5× less VRAM.](#gpu-memory)**
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <img src="docs/speed-light.svg" width="820" alt="How many times faster than the checkpoint's engine with FP8, the server's own time: short text 8.1 times (57 to 7 ms), 829 tokens 2.4 times, 3,187 tokens 3.5 times, 12,568 tokens 3.0 times, a 1920 by 1080 picture 2.2 times.">
+  <img src="docs/speed-light.svg" width="820" alt="Speedup over TorchAO FP8 on RTX PRO 2000. Short text 9.0×, 829 tokens 2.6×, 3,187 tokens 3.5×, 12,568 tokens 3.4×, 1920×1080 picture 2.2×.">
 </picture>
 
 ## Speed
@@ -16,9 +18,9 @@ How many times faster than the checkpoint's own engine on the same card:
 
 | | H100 | RTX 4090 | A40 | RTX PRO 2000 |
 | --- | :---: | :---: | :---: | :---: |
-| Short text | **7.3×**<br><sub>22 → 3 ms</sub> | **4.7×**<br><sub>14 → 3 ms</sub> | **3.9×**<br><sub>35 → 9 ms</sub> | **8.1×**<br><sub>57 → 7 ms</sub> |
-| Text, 3,000 words | **2.2×**<br><sub>44 → 20 ms</sub> | **2.0×**<br><sub>92 → 45 ms</sub> | **1.6×**<br><sub>177 → 108 ms</sub> | **3.5×**<br><sub>402 → 115 ms</sub> |
-| Text, 12,000 words | **2.2×**<br><sub>178 → 80 ms</sub> | **2.2×**<br><sub>470 → 210 ms</sub> | **1.6×**<br><sub>722 → 450 ms</sub> | **3.4×**<br><sub>1,916 → 565 ms</sub> |
+| Short text | **7.3×**<br><sub>22 → 3 ms</sub> | **4.7×**<br><sub>14 → 3 ms</sub> | **3.9×**<br><sub>35 → 9 ms</sub> | **9.0×**<br><sub>57 → 6.35 ms</sub> |
+| Text, 3,000 words | **2.2×**<br><sub>44 → 20 ms</sub> | **2.0×**<br><sub>92 → 45 ms</sub> | **1.6×**<br><sub>177 → 108 ms</sub> | **3.5×**<br><sub>402 → 113.64 ms</sub> |
+| Text, 12,000 words | **2.2×**<br><sub>178 → 80 ms</sub> | **2.2×**<br><sub>470 → 210 ms</sub> | **1.6×**<br><sub>722 → 450 ms</sub> | **3.4×**<br><sub>1,916 → 563.76 ms</sub> |
 | Picture, 1920×1080 | **2.4×**<br><sub>106 → 44 ms</sub> | **2.2×**<br><sub>134 → 62 ms</sub> | **1.6×**<br><sub>236 → 152 ms</sub> | **2.2×**<br><sub>334 → 152 ms</sub> |
 
 On the RTX PRO 2000 against the engine with FP8, as in the chart. All runs: [results/gpus.md](results/gpus.md).
@@ -49,6 +51,22 @@ On a [Jetson Orin Nano](docs/design.md#jetson-orin-nano) (8 GB, JetPack 6), a th
 | Audio clip, 5 s | **2.0×**<br><sub>32 → 16 ms</sub> |
 | Audio clip, 30 s | **1.9×**<br><sub>58 → 31 ms</sub> |
 | Text with the question spoken | **2.2×**<br><sub>37 → 17 ms</sub> |
+
+## GPU memory
+
+Set `D1_MEMORY` to trade speed for lower VRAM use.
+
+| Request | All GPU | `fast` | `balanced` | `minimal` |
+| --- | ---: | ---: | ---: | ---: |
+| 54 tokens | 2,248 MiB · 6.3 ms | 1,748 MiB · 6.4 ms | 996 MiB · 60 ms | **246 MiB** · 115 ms |
+| 12,568 tokens | 2,652 MiB · 564 ms | 1,926 MiB · 566 ms | 1,174 MiB · 570 ms | **424 MiB** · 576 ms |
+| 32,380 tokens | 2,926 MiB · 2.02 s | 2,244 MiB · 2.02 s | 1,488 MiB · 2.02 s | **742 MiB** · 2.03 s |
+
+On the RTX PRO 2000, `minimal` handles 32K tokens in **2.03 s with 742 MiB of VRAM**.
+
+```sh
+D1_MEMORY=minimal docker compose -f docker/compose.yaml up -d --build
+```
 
 ## Decisions
 

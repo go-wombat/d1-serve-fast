@@ -1,4 +1,4 @@
-"""The README's speed chart, from the scored runs in results/runs: for each kind of request, how many times less time
+"""The README's speed chart, from the Rust text medians and scored runs in results/runs: for each kind of request, how many times less time
 the server spends on it than the checkpoint's engine. Writes docs/speed-light.svg and docs/speed-dark.svg.
 python docs/make_chart.py"""
 import json
@@ -16,11 +16,13 @@ FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-se
 
 
 def rows():
-    before, after = (json.load(open(RUNS / f"{name}.speed.json")) for name in ("original", "d1-serve-fast"))
+    before = json.loads((RUNS / "original.speed.json").read_text())
+    # RTX PRO 2000, native FP8 at 1c0940b, median server time in ms.
+    rust_ms = {"5": 6.35, "750": 30.72, "3000": 113.64, "12000": 563.76}
     out = []
     for words, label in (("5", "Short text, 54 tokens"), ("750", "Text, 829 tokens"), ("3000", "Text, 3,187 tokens"),
                          ("12000", "Text, 12,568 tokens")):
-        out.append((label, before["speed"][words]["runtime_ms"], after["speed"][words]["runtime_ms"]))
+        out.append((label, before["speed"][words]["runtime_ms"], rust_ms[words]))
 
     def picture(name):
         runs = list(json.load(open(RUNS / f"{name}.pictures.json")).values())[1:]
@@ -31,7 +33,7 @@ def rows():
 
 
 def ms(v):
-    return f"{v / 1000:.2f} s" if v >= 1000 else f"{v:.0f} ms" if v >= 100 or v == int(v) else f"{v:.1f} ms"
+    return f"{v:,g} ms"
 
 
 def svg(theme, data):
@@ -47,8 +49,8 @@ def svg(theme, data):
                                        for label, b, a in data) + "</desc>",
            f'<rect width="{width}" height="{height}" fill="{c["bg"]}"/>',
            f'<text x="24" y="36" font-size="20" font-weight="600" fill="{c["text"]}">How many times faster</text>',
-           f'<text x="24" y="60" font-size="13" fill="{c["muted"]}">d1-serve-fast against the checkpoint\'s engine '
-           f'with FP8, the server\'s own time, RTX PRO 2000 Blackwell (70 W)</text>']
+           f'<text x="24" y="60" font-size="13" fill="{c["muted"]}">d1-serve-fast against TorchAO '
+           f'FP8, median server time, RTX PRO 2000 Blackwell (70 W)</text>']
     for t in (1, 2, 4, 6, 8):
         out.append(f'<line x1="{x(t):.1f}" y1="{top - 10}" x2="{x(t):.1f}" y2="{top + row * len(data) - 8}" '
                    f'stroke="{c["grid"]}" stroke-width="1"/>')

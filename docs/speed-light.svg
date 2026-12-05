@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="820" height="336" viewBox="0 0 820 336" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
 <title id="t">d1-serve-fast: how many times faster</title>
-<desc id="d">Short text, 54 tokens: 8.1 times faster, 57 ms before, 7 ms now; Text, 829 tokens: 2.4 times faster, 79 ms before, 32.5 ms now; Text, 3,187 tokens: 3.5 times faster, 402 ms before, 115 ms now; Text, 12,568 tokens: 3.0 times faster, 1.92 s before, 636 ms now; Picture, 1920×1080: 2.2 times faster, 334 ms before, 152 ms now</desc>
+<desc id="d">Short text, 54 tokens: 9.0 times faster, 57 ms before, 6.35 ms now; Text, 829 tokens: 2.6 times faster, 79 ms before, 30.72 ms now; Text, 3,187 tokens: 3.5 times faster, 402 ms before, 113.64 ms now; Text, 12,568 tokens: 3.4 times faster, 1,916 ms before, 563.76 ms now; Picture, 1920×1080: 2.2 times faster, 334 ms before, 152 ms now</desc>
 <rect width="820" height="336" fill="#ffffff"/>
 <text x="24" y="36" font-size="20" font-weight="600" fill="#1f2328">How many times faster</text>
-<text x="24" y="60" font-size="13" fill="#59636e">d1-serve-fast against the checkpoint's engine with FP8, the server's own time, RTX PRO 2000 Blackwell (70 W)</text>
+<text x="24" y="60" font-size="13" fill="#59636e">d1-serve-fast against TorchAO FP8, median server time, RTX PRO 2000 Blackwell (70 W)</text>
 <line x1="245.6" y1="82" x2="245.6" y2="294" stroke="#d1d9e0" stroke-width="1"/>
 <text x="245.6" y="312" font-size="12" fill="#59636e" text-anchor="middle">1×</text>
 <line x1="291.1" y1="82" x2="291.1" y2="294" stroke="#d1d9e0" stroke-width="1"/>
@@ -15,17 +15,17 @@
 <line x1="564.4" y1="82" x2="564.4" y2="294" stroke="#d1d9e0" stroke-width="1"/>
 <text x="564.4" y="312" font-size="12" fill="#59636e" text-anchor="middle">8×</text>
 <text x="186" y="105" font-size="14" fill="#1f2328" text-anchor="end">Short text, 54 tokens</text>
-<path d="M200,92 H567.0 A4,4 0 0 1 571.0,96 V106 A4,4 0 0 1 567.0,110 H200 Z" fill="#0969da"/>
-<text x="581.0" y="105" font-size="14" fill="#1f2328" stroke="#ffffff" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan font-weight="600">8.1×</tspan><tspan fill="#59636e" font-size="13">   57 ms → 7 ms</tspan></text>
+<path d="M200,92 H604.9 A4,4 0 0 1 608.9,96 V106 A4,4 0 0 1 604.9,110 H200 Z" fill="#0969da"/>
+<text x="618.9" y="105" font-size="14" fill="#1f2328" stroke="#ffffff" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan font-weight="600">9.0×</tspan><tspan fill="#59636e" font-size="13">   57 ms → 6.35 ms</tspan></text>
 <text x="186" y="147" font-size="14" fill="#1f2328" text-anchor="end">Text, 829 tokens</text>
-<path d="M200,134 H306.7 A4,4 0 0 1 310.7,138 V148 A4,4 0 0 1 306.7,152 H200 Z" fill="#0969da"/>
-<text x="320.7" y="147" font-size="14" fill="#1f2328" stroke="#ffffff" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan font-weight="600">2.4×</tspan><tspan fill="#59636e" font-size="13">   79 ms → 32.5 ms</tspan></text>
+<path d="M200,134 H313.2 A4,4 0 0 1 317.2,138 V148 A4,4 0 0 1 313.2,152 H200 Z" fill="#0969da"/>
+<text x="327.2" y="147" font-size="14" fill="#1f2328" stroke="#ffffff" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan font-weight="600">2.6×</tspan><tspan fill="#59636e" font-size="13">   79 ms → 30.72 ms</tspan></text>
 <text x="186" y="189" font-size="14" fill="#1f2328" text-anchor="end">Text, 3,187 tokens</text>
-<path d="M200,176 H355.2 A4,4 0 0 1 359.2,180 V190 A4,4 0 0 1 355.2,194 H200 Z" fill="#0969da"/>
-<text x="369.2" y="189" font-size="14" fill="#1f2328" stroke="#ffffff" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan font-weight="600">3.5×</tspan><tspan fill="#59636e" font-size="13">   402 ms → 115 ms</tspan></text>
+<path d="M200,176 H357.2 A4,4 0 0 1 361.2,180 V190 A4,4 0 0 1 357.2,194 H200 Z" fill="#0969da"/>
+<text x="371.2" y="189" font-size="14" fill="#1f2328" stroke="#ffffff" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan font-weight="600">3.5×</tspan><tspan fill="#59636e" font-size="13">   402 ms → 113.64 ms</tspan></text>
 <text x="186" y="231" font-size="14" fill="#1f2328" text-anchor="end">Text, 12,568 tokens</text>
-<path d="M200,218 H333.1 A4,4 0 0 1 337.1,222 V232 A4,4 0 0 1 333.1,236 H200 Z" fill="#0969da"/>
-<text x="347.1" y="231" font-size="14" fill="#1f2328" stroke="#ffffff" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan font-weight="600">3.0×</tspan><tspan fill="#59636e" font-size="13">   1.92 s → 636 ms</tspan></text>
+<path d="M200,218 H350.8 A4,4 0 0 1 354.8,222 V232 A4,4 0 0 1 350.8,236 H200 Z" fill="#0969da"/>
+<text x="364.8" y="231" font-size="14" fill="#1f2328" stroke="#ffffff" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan font-weight="600">3.4×</tspan><tspan fill="#59636e" font-size="13">   1,916 ms → 563.76 ms</tspan></text>
 <text x="186" y="273" font-size="14" fill="#1f2328" text-anchor="end">Picture, 1920×1080</text>
 <path d="M200,260 H296.1 A4,4 0 0 1 300.1,264 V274 A4,4 0 0 1 296.1,278 H200 Z" fill="#0969da"/>
 <text x="310.1" y="273" font-size="14" fill="#1f2328" stroke="#ffffff" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan font-weight="600">2.2×</tspan><tspan fill="#59636e" font-size="13">   334 ms → 152 ms</tspan></text>

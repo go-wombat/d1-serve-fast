@@ -4,6 +4,24 @@ The runs made while the server was built, on the RTX PRO 2000, against the check
 server's `--quant none` as the decision reference. Every GPU under one protocol, against the checkpoint's own engine
 (BF16) on the same GPU, is in [gpus.md](gpus.md).
 
+## Rust speed and memory
+
+The README chart uses the original TorchAO FP8 times below and the Rust text medians from `1c0940b` on the RTX PRO 2000. The picture comparison is unchanged. Run `docs/make_chart.py` to regenerate both charts.
+
+The memory comparison uses a 2,828 MiB process reading from the earlier Python FP8 run and 246 MiB in Rust minimal mode (11.5×). The 9× speed result uses GPU mode.
+
+Warm server time in ms for the memory runs, one request at a time. All four modes matched all 123 saved answers.
+
+| Tokens | GPU | Fast | Balanced | Minimal |
+| ---: | ---: | ---: | ---: | ---: |
+| 54 | 6.34 | 6.40 | 60.11 | 114.55 |
+| 829 | 28.74 | 29.07 | 61.48 | 115.84 |
+| 3,187 | 113.99 | 114.99 | 118.97 | 164.17 |
+| 12,568 | 563.73 | 566.18 | 570.05 | 576.10 |
+| 32,380 | 2,021.64 | 2,024.30 | 2,015.62 | 2,029.40 |
+
+See [GPU memory](../README.md#gpu-memory) for the corresponding VRAM readings.
+
 ## Setup
 
 - **GPU:** NVIDIA RTX PRO 2000 Blackwell (sm_120), 16 GB, 288 GB/s, 70 W power limit.

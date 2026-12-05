@@ -40,21 +40,15 @@ impl Input {
         &mut self,
         program: &str,
         format: &str,
+        options: &[&str],
         args: &[&str],
         limit: usize,
     ) -> Result<Vec<u8>, String> {
         self.0.rewind().map_err(|e| e.to_string())?;
         let mut child = Command::new(program)
-            .args([
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "fd",
-                "-f",
-                format,
-                "-i",
-                "fd:",
-            ])
+            .args(["-v", "error", "-protocol_whitelist", "fd", "-f", format])
+            .args(options)
+            .args(["-i", "fd:"])
             .args(args)
             .stdin(self.0.try_clone().map_err(|e| e.to_string())?)
             .stdout(Stdio::piped())
@@ -94,6 +88,7 @@ pub(super) fn audio(mime: &str, bytes: &[u8], max_samples: usize) -> Result<Vec<
     let pcm = Input::new(bytes).map_err(|e| e.to_string())?.run(
         "ffmpeg",
         format,
+        &[],
         &[
             "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
         ],
@@ -139,6 +134,44 @@ fn samples(total: usize, fps: f64, limit: usize) -> Result<Vec<usize>, String> {
         .collect())
 }
 
+// Clockwise quarter turns that show a video's stored frames upright. ffprobe reports the display matrix's rotation
+// counterclockwise, in degrees.
+fn quarter_turns(stream: &Value) -> usize {
+    let degrees = stream["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|d| d["rotation"].as_f64())
+        .unwrap_or(0.);
+    ((-degrees / 90.).round() as i64).rem_euclid(4) as usize
+}
+
+// Turn each w x h RGB frame clockwise by the given quarter turns.
+fn turn(rgb: Vec<u8>, w: usize, h: usize, quarters: usize) -> (Vec<u8>, usize, usize) {
+    if quarters == 0 {
+        return (rgb, w, h);
+    }
+    let (tw, th) = if quarters == 2 { (w, h) } else { (h, w) };
+    let mut out = vec![0; rgb.len()];
+    for (src, dst) in rgb
+        .chunks_exact(w * h * 3)
+        .zip(out.chunks_exact_mut(w * h * 3))
+    {
+        for y in 0..h {
+            for x in 0..w {
+                let (tx, ty) = match quarters {
+                    1 => (h - 1 - y, x),
+                    2 => (w - 1 - x, h - 1 - y),
+                    _ => (y, w - 1 - x),
+                };
+                let (s, d) = (3 * (y * w + x), 3 * (ty * tw + tx));
+                dst[d..d + 3].copy_from_slice(&src[s..s + 3]);
+            }
+        }
+    }
+    (out, tw, th)
+}
+
 impl Picture {
     pub fn video(item: &Value, limit: usize) -> Result<Vec<(f64, Self)>, String> {
         if let Some(frames) = item["frames"].as_array() {
@@ -173,11 +206,12 @@ impl Picture {
         let info = input.run(
             "ffprobe",
             "mov",
+            &[],
             &[
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height,avg_frame_rate,nb_frames",
+                "stream=width,height,avg_frame_rate,nb_frames:stream_side_data=rotation",
                 "-of",
                 "json",
             ],
@@ -209,9 +243,13 @@ impl Picture {
             .join("+");
         let filter = format!("select='{select}',scale={w}:{h}:flags=bicubic");
         let size = w * h * 3;
+        // Phones store a portrait video as landscape frames with a rotation to display them. ffmpeg's own rotation
+        // would need filters the image's ffmpeg leaves out and frames of the displayed size: scale the stored frames,
+        // then turn them here.
         let rgb = input.run(
             "ffmpeg",
             "mov",
+            &["-noautorotate"],
             &[
                 "-map",
                 "0:v:0",
@@ -230,6 +268,7 @@ impl Picture {
         if rgb.len() != n * size {
             return Err("Incomplete video frames".into());
         }
+        let (rgb, w, h) = turn(rgb, w, h, quarter_turns(v));
         Ok(Self::pairs(&rgb, w, h, &indices, fps))
     }
 

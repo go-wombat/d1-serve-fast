@@ -1,4 +1,4 @@
-FROM rust:1.88.0-slim-bookworm AS build
+FROM rust:1.95.0-slim-bookworm AS build
 ADD https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb /tmp/cuda.deb
 RUN dpkg -i /tmp/cuda.deb && apt-get update && apt-get install -y --no-install-recommends \
     g++ make cuda-nvcc-13-0 cuda-cccl-13-0 libcublas-dev-13-0 && rm -rf /var/lib/apt/lists/*

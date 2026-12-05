@@ -1,8 +1,8 @@
 use crate::boxes;
 use d1_rows::native::{Clip, Picture, Sequence, MAX, MAX_LOGITS};
+use fastokens::Tokenizer;
 use serde_json::{json, Map, Value};
 use std::{fs, path::Path};
-use tokenizers::Tokenizer;
 
 type Result<T> = std::result::Result<T, String>;
 pub struct Prompt {
@@ -22,6 +22,26 @@ pub struct Request {
     paths: Vec<(usize, usize, String)>,
     positions: Vec<(u32, usize, usize)>,
 }
+// d1 uses untrimmed byte-level BPE. Each vocabulary character represents one
+// byte. A UTF-8 character split across tokens belongs to both source spans.
+fn offsets(tok: &Tokenizer, text: &str, ids: &[u32]) -> Result<Vec<(usize, usize)>> {
+    let mut end = 0;
+    let mut spans = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let token = tok.id_to_token(id).ok_or("Unknown token")?;
+        let start = end;
+        end += token.chars().count();
+        spans.push((
+            text.floor_char_boundary(start),
+            text.ceil_char_boundary(end),
+        ));
+    }
+    if end != text.len() {
+        return Err("Expected d1 byte-level token offsets".into());
+    }
+    Ok(spans)
+}
+
 fn reads_span(kind: &str) -> bool {
     matches!(kind, "text" | "date" | "number")
 }
@@ -38,14 +58,14 @@ struct Question {
 impl Prompt {
     pub fn load(dir: &Path) -> Result<Self> {
         let tokenizer =
-            Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
+            Tokenizer::from_file(&dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
         let mut specials: Vec<_> = tokenizer
-            .get_added_tokens_decoder()
-            .into_values()
+            .added_token_configs()
+            .iter()
             .filter(|v| {
                 v.special && v.content.chars().count() > 1 && !v.content.contains('\u{200b}')
             })
-            .map(|v| v.content)
+            .map(|v| v.content.clone())
             .collect();
         specials.sort_by_key(|s| std::cmp::Reverse(s.len()));
         let read = |file: &str| -> Result<Value> {
@@ -83,6 +103,11 @@ impl Prompt {
                 .collect::<Option<Vec<_>>>()
                 .unwrap_or_default();
         }
+        // Return temporary vocabulary-loading allocations before serving.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::malloc_trim(0);
+        }
         Ok(p)
     }
     fn plain(&self, text: &str) -> String {
@@ -97,7 +122,7 @@ impl Prompt {
         out
     }
     fn single(&self, s: &str) -> Option<u32> {
-        match self.tokenizer.encode(s, false).ok()?.get_ids() {
+        match self.tokenizer.encode(s).ok()?.as_slice() {
             [id] => Some(*id),
             _ => None,
         }
@@ -476,10 +501,9 @@ impl Prompt {
                     let with_newline = format!("{suffix}\n");
                     let enc = self
                         .tokenizer
-                        .encode(with_newline.as_str(), false)
+                        .encode(&with_newline)
                         .map_err(|e| e.to_string())?;
-                    if enc
-                        .get_offsets()
+                    if offsets(&self.tokenizer, &with_newline, &enc)?
                         .last()
                         .is_some_and(|&(a, b)| a < suffix.len() && b == with_newline.len())
                     {
@@ -503,8 +527,9 @@ impl Prompt {
                     markers.push(head.len() + suffix.len() - 1);
                 }
             }
-            let encode = |s: &str| self.tokenizer.encode(s, false).map_err(|e| e.to_string());
-            let enc = encode(&format!("{head}{suffix}"))?;
+            let encode = |s: &str| self.tokenizer.encode(s).map_err(|e| e.to_string());
+            let text = format!("{head}{suffix}");
+            let enc = encode(&text)?;
             let shared = if first {
                 enc.len()
                     .checked_sub(encode(&suffix)?.len())
@@ -513,7 +538,7 @@ impl Prompt {
                 0
             };
             let base = seq.tokens.len();
-            for (j, &id) in enc.get_ids().iter().enumerate() {
+            for (j, &id) in enc.iter().enumerate() {
                 seq.tokens.push([
                     id,
                     if j < shared {
@@ -524,7 +549,7 @@ impl Prompt {
                 ]);
             }
             if first && !pictures.is_empty() {
-                let ids = enc.get_ids();
+                let ids = &enc;
                 let mut pos = 0;
                 for (token, picture) in &pictures {
                     pos += ids[pos..]
@@ -541,7 +566,7 @@ impl Prompt {
             }
             let mut pos = 0;
             for clip in clips.iter().filter(|_| first).chain(spoken.iter()) {
-                let ids = enc.get_ids();
+                let ids = &enc;
                 pos += ids[pos..]
                     .iter()
                     .position(|&id| id == 125031)
@@ -553,7 +578,11 @@ impl Prompt {
                 seq.audio.push((base + pos, clip.clone()));
                 pos = end;
             }
-            let offsets = enc.get_offsets();
+            let offsets = if (i == 0 && extract) || !markers.is_empty() {
+                offsets(&self.tokenizer, &text, &enc)?
+            } else {
+                Vec::new()
+            };
             if i == 0 && extract {
                 // Tokenizer offsets are bytes in the escaped prompt. Map inserted
                 // zero-width separators back to the caller's original text.
@@ -580,12 +609,11 @@ impl Prompt {
             }
             let mut slots = vec![];
             for marker in markers {
-                slots.push(
-                    offsets
-                        .iter()
-                        .position(|&(a, b)| a <= marker && marker < b)
-                        .ok_or("Missing choice marker")?,
-                );
+                let slot = offsets.partition_point(|&(_, end)| end <= marker);
+                if !offsets.get(slot).is_some_and(|&(start, _)| start <= marker) {
+                    return Err("Missing choice marker".into());
+                }
+                slots.push(slot);
             }
             if slots.is_empty() {
                 slots.push(enc.len() - 1)

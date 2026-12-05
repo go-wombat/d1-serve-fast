@@ -253,12 +253,23 @@ impl Drop for Nvfp4 {
     }
 }
 
+// Only the first two convolutions are independent of the questions.
+// Bound the extra device storage to 32 MiB and keep one text prefix.
+const PREFIX_LIMIT: usize = 8192;
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Prefix {
+    None,
+    Save(usize),
+    Reuse(usize),
+}
+
 // Each field changes the kernels or buffer offsets recorded during capture.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct GraphKey {
     rows: i32,
     has_media: bool,
     suffix_start: i32,
+    prefix: Prefix,
 }
 
 // Every captured graph refers to these same allocations. Requests run serially.
@@ -273,6 +284,8 @@ pub struct Engine {
     layers: Vec<Block>,
     ids: Device,
     capacity: usize,
+    saved: Device,
+    prefix: Vec<[u32; 2]>,
     h: Device,
     wide: Device,
     tmp: Device,
@@ -406,6 +419,8 @@ impl Engine {
             norm: f.tensor("embedding_norm", &[2048]),
             ids: Device::new(size_of::<u32>() * input::words(MAX, MAX_LOGITS)),
             capacity: 512,
+            saved: Device(null_mut()),
+            prefix: Vec::new(),
             h: Device::new(512 * HIDDEN_BYTES),
             wide: Device::new(512 * 15360 * 2),
             tmp: Device::new(512 * HIDDEN_BYTES),
@@ -485,10 +500,35 @@ impl Engine {
         if !key.has_media {
             text_embed(rows, self.ids.0, self.table.0, h, s);
         }
+        // Two seven-tap convolutions need 12 preceding rows. Keep 16 for alignment.
+        let overlap_start = match key.prefix {
+            Prefix::Reuse(n) => n as i32 - 16,
+            _ => 0,
+        };
         for (i, l) in self.layers.iter().enumerate() {
+            if i == 2 {
+                match key.prefix {
+                    Prefix::Save(n) => {
+                        check(cudaMemcpyAsync(self.saved.0, h, n * HIDDEN_BYTES, 3, s))
+                    }
+                    Prefix::Reuse(n) => {
+                        check(cudaMemcpyAsync(h, self.saved.0, n * HIDDEN_BYTES, 3, s))
+                    }
+                    Prefix::None => (),
+                }
+            }
+            let skip = if i < 2 { overlap_start } else { 0 };
             // The penultimate attention still needs every key and value.
-            let input_start = if i + 1 == self.layers.len() { start } else { 0 };
-            let output_start = if i + 2 >= self.layers.len() { start } else { 0 };
+            let input_start = if i + 1 == self.layers.len() {
+                start
+            } else {
+                skip
+            };
+            let output_start = if i + 2 >= self.layers.len() {
+                start
+            } else {
+                skip
+            };
             let input_rows = rows - input_start;
             self.convert(
                 input_rows,
@@ -566,6 +606,10 @@ impl Engine {
                 check(cudaGraphExecDestroy(g));
             }
         }
+        if self.capacity < PREFIX_LIMIT {
+            self.saved = Device(null_mut());
+            self.prefix.clear();
+        }
         let n = m.next_power_of_two().min(MAX);
         let tile = n.min(MLP_ROWS);
         for buf in [&mut self.h, &mut self.tmp, &mut self.wide, &mut self.q] {
@@ -587,7 +631,6 @@ impl Engine {
     }
     fn suffix_start(&self, rows: usize, seqs: &[&Sequence]) -> i32 {
         // Only the final attention + convolution pair can use this shortcut.
-        let [seq] = seqs else { return 0 };
         let [.., attention, conv] = self.layers.as_slice() else {
             return 0;
         };
@@ -595,18 +638,21 @@ impl Engine {
         {
             return 0;
         }
-        // Keep one padding bucket plus room for the six preceding convolution
-        // inputs. Span pointers can reference any hidden row and need a full pass.
-        let suffix = if rows < 512 { 32 } else { 144 };
-        let start = rows.saturating_sub(suffix);
-        if seq
-            .reads
-            .iter()
-            .any(|&[row, id]| id >= VOCAB || (row as usize) < start + 6)
-        {
-            return 0;
+        // Keep the six rows of convolution history before the earliest read
+        // across the packed sequences. Span pointers still need the full pass.
+        let mut base = 0;
+        let mut first = rows;
+        for seq in seqs {
+            for &[row, id] in &seq.reads {
+                if id >= VOCAB {
+                    return 0;
+                }
+                first = first.min(base + row as usize);
+            }
+            base += seq.tokens.len();
         }
-        start as i32
+        let step = if rows < 512 { 16 } else { 128 };
+        (first.saturating_sub(6) / step * step) as i32
     }
 
     fn embed_media(&mut self, rows: i32, seqs: &[&Sequence]) {
@@ -631,6 +677,37 @@ impl Engine {
         }
     }
 
+    fn text_prefix(&mut self, seqs: &[&Sequence]) -> Prefix {
+        let [seq] = seqs else { return Prefix::None };
+        if !seq.pictures.is_empty()
+            || !seq.audio.is_empty()
+            || !self.layers[..2]
+                .iter()
+                .all(|l| matches!(l.mix, Mixer::Conv(_)))
+        {
+            return Prefix::None;
+        }
+        let shared = seq
+            .tokens
+            .iter()
+            .take(PREFIX_LIMIT)
+            .take_while(|row| row[1] == 0)
+            .count();
+        let n = shared / 128 * 128;
+        if n < 512 {
+            return Prefix::None;
+        }
+        if self.prefix == seq.tokens[..n] {
+            return Prefix::Reuse(n);
+        }
+        if self.saved.0.is_null() {
+            self.saved = Device::new(self.capacity.min(PREFIX_LIMIT) * HIDDEN_BYTES);
+        }
+        self.prefix.clear();
+        self.prefix.extend_from_slice(&seq.tokens[..n]);
+        Prefix::Save(n)
+    }
+
     pub fn logits(&mut self, seqs: &[&Sequence]) -> Vec<f32> {
         let (rows, read_count, input) = input::pack(seqs);
         self.reserve(rows);
@@ -640,6 +717,7 @@ impl Engine {
                 .iter()
                 .any(|s| !s.pictures.is_empty() || !s.audio.is_empty()),
             suffix_start: self.suffix_start(rows, seqs),
+            prefix: self.text_prefix(seqs),
         };
         let graph = self.graph(key);
         let mut logits = vec![0f32; read_count];

@@ -1,6 +1,6 @@
 # Changelog
 
-## Rust + CUDA — 2026-12-05
+## 0.1.10 — 2026-12-05
 
 **Up to 9× faster. Up to 11.5× less VRAM.**
 

@@ -1,5 +1,5 @@
 use crate::boxes;
-use d1_rows::native::{Clip, Picture, Sequence, MAX, MAX_LOGITS};
+use d1_rows::native::{Clip, Picture, Sequence, MAX_LOGITS, SETTINGS};
 use fastokens::Tokenizer;
 use serde_json::{json, Map, Value};
 use std::{fs, path::Path};
@@ -12,7 +12,7 @@ pub struct Prompt {
     calibration: Value,
     yes_no: Vec<Vec<u32>>,
     edges: Vec<Vec<u32>>,
-    set_size: usize,
+    pub set_size: usize,
     numeric_tokens: bool,
 }
 pub struct Request {
@@ -159,6 +159,9 @@ impl Prompt {
     fn clip(&self, item: &Value) -> Result<std::sync::Arc<Clip>> {
         if !self.omni {
             return Err("Audio requires d1-Omni-2B".into());
+        }
+        if SETTINGS.audio == "off" {
+            return Err("Audio disabled by D1_AUDIO".into());
         }
         Clip::decode(item).map(std::sync::Arc::new)
     }
@@ -386,8 +389,16 @@ impl Prompt {
         ))
     }
 
-    pub fn prepare(&self, line: &str) -> Result<Request> {
-        let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    pub fn prepare(&self, v: &Value) -> Result<Request> {
+        let limit = SETTINGS.max_tokens;
+        let set_size = match &v["set_size"] {
+            Value::Null => self.set_size,
+            n => n
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or("set_size must be a positive integer")?,
+        };
         let audio = match &v["audio"] {
             Value::Null => &[][..],
             Value::Array(items) => items.as_slice(),
@@ -398,6 +409,14 @@ impl Prompt {
             Value::Array(items) => items.as_slice(),
             _ => return Err("Expected an images array".into()),
         };
+        let videos = match &v["videos"] {
+            Value::Null => &[][..],
+            Value::Array(items) => items.as_slice(),
+            _ => return Err("Expected a videos array".into()),
+        };
+        if SETTINGS.vision == "off" && (!images.is_empty() || !videos.is_empty()) {
+            return Err("Images and video disabled by D1_VISION".into());
+        }
         let qs = v["questions"]
             .as_object()
             .filter(|v| !v.is_empty())
@@ -413,7 +432,7 @@ impl Prompt {
         for item in images {
             let picture = std::sync::Arc::new(Picture::decode(item)?);
             total += picture.tokens() + 2;
-            if total > MAX {
+            if total > limit {
                 return Err("Images exceed context size".into());
             }
             prefix.push_str("<|vision_start|>");
@@ -422,34 +441,34 @@ impl Prompt {
             pictures.push((125030, picture));
         }
         let mut soundtracks = Vec::new();
-        if !v["videos"].is_null() {
-            let videos = v["videos"].as_array().ok_or("Expected a videos array")?;
-            if !self.omni && !videos.is_empty() {
-                return Err("Video requires d1-Omni-2B".into());
+        for video in videos {
+            if video["include_audio"] == true {
+                if !self.omni {
+                    return Err("Video audio requires d1-Omni-2B".into());
+                }
+                if SETTINGS.audio == "off" {
+                    return Err("Audio disabled by D1_AUDIO".into());
+                }
+                soundtracks.push(video);
             }
-            for video in videos {
-                if video["include_audio"] == true {
-                    soundtracks.push(video);
+            prefix.push_str("<|vision_start|>");
+            for (time, pair) in Picture::video(video, if self.omni { 384 } else { 768 })? {
+                total += pair.tokens() + 2;
+                if total > limit {
+                    return Err("Videos exceed context size".into());
                 }
-                prefix.push_str("<|vision_start|>");
-                for (time, pair) in Picture::video(video)? {
-                    total += pair.tokens() + 2;
-                    if total > MAX {
-                        return Err("Videos exceed context size".into());
-                    }
-                    prefix.push_str(&format!("<{time:.1} seconds><|vision_start|>"));
-                    prefix.push_str(&"<|video|>".repeat(pair.tokens()));
-                    prefix.push_str("<|vision_end|>");
-                    pictures.push((125029, std::sync::Arc::new(pair)));
-                }
+                prefix.push_str(&format!("<{time:.1} seconds><|vision_start|>"));
+                prefix.push_str(&"<|video|>".repeat(pair.tokens()));
                 prefix.push_str("<|vision_end|>");
+                pictures.push((125029, std::sync::Arc::new(pair)));
             }
+            prefix.push_str("<|vision_end|>");
         }
         let mut clips = vec![];
         for item in soundtracks.into_iter().chain(audio) {
             let clip = self.clip(item)?;
             total += clip.tokens() + 2;
-            if total > MAX {
+            if total > limit {
                 return Err("Media exceed context size".into());
             }
             prefix.push_str(&clip.markup());
@@ -482,7 +501,7 @@ impl Prompt {
                 None
             };
             let (question, mut suffix) = self.question(q, spoken.as_deref())?;
-            let first = i % self.set_size == 0;
+            let first = i % set_size == 0;
             if first {
                 sequences.push(Sequence::default())
             }
@@ -544,7 +563,7 @@ impl Prompt {
                     if j < shared {
                         0
                     } else {
-                        (i % self.set_size + 1) as u32
+                        (i % set_size + 1) as u32
                     },
                 ]);
             }
@@ -637,9 +656,9 @@ impl Prompt {
                     seq.reads.push([(base + slot) as u32, id]);
                 }
             }
-            if seq.tokens.len() > MAX || seq.reads.len() > MAX_LOGITS {
+            if seq.tokens.len() > limit || seq.reads.len() > MAX_LOGITS {
                 return Err(format!(
-                    "Question set exceeds {MAX} tokens or {MAX_LOGITS} answer logits"
+                    "Question set exceeds {limit} tokens or {MAX_LOGITS} answer logits"
                 ));
             }
             questions.push((name.clone(), question));

@@ -127,8 +127,44 @@ fn dimensions(w: usize, h: usize, n: usize) -> Result<(usize, usize), String> {
     Ok((resize(w), resize(h)))
 }
 
+fn samples(total: usize, fps: f64, limit: usize) -> Result<Vec<usize>, String> {
+    if total < 2 || !fps.is_finite() || fps <= 0. {
+        return Err("Video needs at least two frames and positive fps".into());
+    }
+    let n = ((2. * total as f64 / fps) as usize)
+        .clamp(4, limit)
+        .min(total);
+    Ok((0..n)
+        .map(|i| ((i * (total - 1)) as f64 / (n - 1) as f64).round_ties_even() as usize)
+        .collect())
+}
+
 impl Picture {
-    pub fn video(item: &Value) -> Result<Vec<(f64, Self)>, String> {
+    pub fn video(item: &Value, limit: usize) -> Result<Vec<(f64, Self)>, String> {
+        if let Some(frames) = item["frames"].as_array() {
+            let fps = item["fps"].as_f64().ok_or("Missing video fps")?;
+            let indices = samples(frames.len(), fps, limit)?;
+            let first = Self::rgb(&frames[0])?;
+            let (width, height) = first.dimensions();
+            let (w, h) = dimensions(width as usize, height as usize, indices.len())?;
+            let mut rgb = Vec::with_capacity(w * h * 3 * indices.len());
+            let mut first = Some(first);
+            for &i in &indices {
+                let frame = match first.take() {
+                    Some(frame) => frame,
+                    None => Self::rgb(&frames[i])?,
+                };
+                if frame.dimensions() != (width, height) {
+                    return Err("Video frames must have matching dimensions".into());
+                }
+                if (w, h) == (width as usize, height as usize) {
+                    rgb.extend_from_slice(&frame);
+                } else {
+                    rgb.extend_from_slice(&super::vision::resize(&frame, w as u32, h as u32)?);
+                }
+            }
+            return Ok(Self::pairs(&rgb, w, h, &indices, fps));
+        }
         let (mime, bytes) = embedded(item)?;
         if mime != "video/mp4" {
             return Err("Expected video/mp4".into());
@@ -159,20 +195,13 @@ impl Picture {
             .and_then(|s| s.split_once('/'))
             .ok_or("Missing video fps")?;
         let fps = a.parse::<f64>().unwrap_or_default() / b.parse::<f64>().unwrap_or_default();
-        if !fps.is_finite() || fps <= 0. {
-            return Err("Invalid video fps".into());
-        }
-        let n = ((2. * total as f64 / fps) as usize)
-            .clamp(4, 384)
-            .min(total);
+        let indices = samples(total, fps, limit)?;
+        let n = indices.len();
         let (w, h) = dimensions(
             v["width"].as_u64().unwrap_or_default() as usize,
             v["height"].as_u64().unwrap_or_default() as usize,
             n,
         )?;
-        let indices: Vec<_> = (0..n)
-            .map(|i| ((i * (total - 1)) as f64 / (n - 1) as f64).round_ties_even() as usize)
-            .collect();
         let select = indices
             .iter()
             .map(|i| format!("eq(n,{i})"))
@@ -201,6 +230,12 @@ impl Picture {
         if rgb.len() != n * size {
             return Err("Incomplete video frames".into());
         }
+        Ok(Self::pairs(&rgb, w, h, &indices, fps))
+    }
+
+    fn pairs(rgb: &[u8], w: usize, h: usize, indices: &[usize], fps: f64) -> Vec<(f64, Self)> {
+        let size = w * h * 3;
+        let n = indices.len();
         let mut pairs = Vec::new();
         for i in (0..n).step_by(2) {
             let j = (i + 1).min(n - 1);
@@ -211,6 +246,6 @@ impl Picture {
             }
             pairs.push((time, Self::pair(pixels, w, h)));
         }
-        Ok(pairs)
+        pairs
     }
 }

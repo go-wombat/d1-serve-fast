@@ -3,32 +3,23 @@ name = "d1_rows"
 version = "0.1.0"
 edition = "2021"
 
-[lib]
-crate-type = ["cdylib", "rlib"]
-
 [dependencies]
-fast_image_resize = { version = "=5.3.0", optional = true }
-libc = { version = "0.2", optional = true }
-rustfft = { version = "6.4", optional = true }
-image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
-base64 = { version = "0.22", optional = true }
-http-body-util = { version = "0.1", optional = true }
-hyper = { version = "1", features = ["http1", "server"], optional = true }
-hyper-util = { version = "0.1", features = ["tokio"], optional = true }
-regex = { version = "1", optional = true }
-unicode-normalization-alignments = { version = "0.1", optional = true }
+fast_image_resize = "=5.3.0"
+libc = "0.2"
+rustfft = "6.4"
+image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp"] }
+base64 = "0.22"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+regex = "1"
+unicode-normalization-alignments = "0.1"
 memmap2 = "0.9"
 safetensors = { version = "0.6", default-features = false, features = ["std"] }
-serde_json = { version = "1", features = ["preserve_order"], optional = true }
-fastokens = { version = "0.3.7", default-features = false, optional = true }
-tokio = { version = "1", features = ["net", "rt", "sync"], optional = true }
+serde_json = { version = "1", features = ["preserve_order"] }
+fastokens = { version = "0.3.7", default-features = false }
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
 
 [[bin]]
 name = "d1-text"
 path = "src/main.rs"
-required-features = ["native"]
-
-[features]
-cuda = []
-sm120 = ["cuda"]
-native = ["sm120", "dep:fast_image_resize", "dep:libc", "dep:rustfft", "dep:image", "dep:base64", "dep:regex", "dep:unicode-normalization-alignments", "dep:serde_json", "dep:fastokens", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:tokio"]

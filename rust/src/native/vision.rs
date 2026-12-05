@@ -16,7 +16,7 @@ extern "C" {
     fn bf16_mm(m: i32, n: i32, k: i32, x: P, w: P, out: P, stride: i32, add: bool, s: P) -> i32;
 }
 
-fn resize(rgb: &image::RgbImage, w: u32, h: u32) -> Result<image::RgbImage, String> {
+pub(super) fn resize(rgb: &image::RgbImage, w: u32, h: u32) -> Result<image::RgbImage, String> {
     use fast_image_resize::{
         images::{Image, ImageRef},
         FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
@@ -47,7 +47,7 @@ impl Picture {
     pub fn tokens(&self) -> usize {
         (self.h * self.w / 4) as usize
     }
-    pub fn decode(item: &Value) -> Result<Self, String> {
+    pub(super) fn rgb(item: &Value) -> Result<image::RgbImage, String> {
         use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
         let (mime, bytes) = media::embedded(item)?;
         let fmt = match mime {
@@ -70,7 +70,10 @@ impl Picture {
         let orientation = decoder.orientation().map_err(|e| e.to_string())?;
         let mut decoded = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
         decoded.apply_orientation(orientation);
-        let mut rgb = decoded.into_rgb8();
+        Ok(decoded.into_rgb8())
+    }
+    pub fn decode(item: &Value) -> Result<Self, String> {
+        let mut rgb = Self::rgb(item)?;
         let (w, h) = rgb.dimensions();
         // The checkpoint caps RGB area first, then rounds to 2x2 merge blocks.
         let scale = (1_638_400. / (w as f64 * h as f64)).sqrt().min(1.);
@@ -165,9 +168,8 @@ impl Drop for Vision {
 }
 impl Vision {
     // groups: D1_VISION_INT8, see Engine::vision_int8.
-    pub(super) fn load(path: &CString, stream: P, n: usize, groups: &str) -> Self {
-        let f = File(unsafe { gpu::weights_open(path.as_ptr()) });
-        assert!(!f.0.is_null(), "cannot open vision checkpoint");
+    pub(super) fn load(path: &Path, stream: P, n: usize, groups: &str) -> Self {
+        let f = Checkpoint::open(path).expect("cannot open vision checkpoint");
         // The Orin build multiplies in CUTLASS (bf16.cu) and does not load cuBLAS.
         let mut handle = null_mut();
         if !cfg!(d1_orin) {
@@ -225,10 +227,15 @@ impl Vision {
                 op,
                 out,
                 ffn: t("ffn_norm", &[1024]),
-                gate_up: matrix("gateup", &["feed_forward.w1", "feed_forward.w3"], 5120, 1024),
+                gate_up: matrix(
+                    "gateup",
+                    &["feed_forward.w1", "feed_forward.w3"],
+                    5120,
+                    1024,
+                ),
                 down: matrix("down", &["feed_forward.w2"], 1024, 2560),
             });
-            unsafe { gpu::discard_pages(f.0) }
+            f.discard_pages();
         }
         Self {
             handle,

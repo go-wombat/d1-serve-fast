@@ -7,6 +7,21 @@ services:
     ports:
       - "127.0.0.1:8080:18080"
     environment:
+      D1_MEMORY: "${D1_MEMORY:-auto}"
+      D1_PREFIX_CACHE: "${D1_PREFIX_CACHE:-1}"
+      D1_PREFIX_CACHE_TOKENS: "${D1_PREFIX_CACHE_TOKENS:-8192}"
+      D1_WARMUP: "${D1_WARMUP:-0}"
+      D1_MLP_CHUNK_SIZE: "${D1_MLP_CHUNK_SIZE:-}"
+      D1_VISION: "${D1_VISION:-lazy}"
+      D1_AUDIO: "${D1_AUDIO:-lazy}"
+      D1_RAM_LAYERS: "${D1_RAM_LAYERS:-}"
+      D1_VRAM_MIB: "${D1_VRAM_MIB:-0}"
+      D1_MAX_TOKENS: "${D1_MAX_TOKENS:-128000}"
+      D1_MAX_BATCH: "${D1_MAX_BATCH:-4}"
+      D1_BATCH_WAIT_MS: "${D1_BATCH_WAIT_MS:-}"
+      D1_IDLE_SECS: "${D1_IDLE_SECS:-}"
+      D1_GRAPHS: "${D1_GRAPHS:-1}"
+      D1_VISION_INT8:
       D1_PRECISION: "${D1_PRECISION:-auto}"
       D1_NVFP4_MLP: "${D1_NVFP4_MLP:-0}"
     volumes:
@@ -16,6 +31,6 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              device_ids: ["${D1_GPU:-0}"]
               capabilities: [gpu]
     restart: unless-stopped

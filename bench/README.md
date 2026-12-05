@@ -5,6 +5,7 @@ running server.
 
 | Script | |
 | --- | --- |
+| `typed_decisions.py ENGINE CHECKPOINT OUT.jsonl` | Standard d1 quality and latency benchmark. Run in Docker with DuckDB and the local Rust executable. Downloads the pinned [Typed Decisions](https://huggingface.co/datasets/LocalLLaMA/typed-decisions) test split, 400 cases and 2,000 decisions. Use `--binary` only for single yes/no experiments and compare with the matching binary baseline. |
 | `gen_texts.py OUT.json` | 200 texts with and without personal data, in English, Dutch, French and Danish (`data/texts.json`) |
 | `gen_borderline.py OUT.json [count]` | candidates with weak or partial identifiers: a first name, an internal address, an order number |
 | `select_borderline.py CANDIDATES SCORED OUT` | keep the candidates a scored run puts between 0.1 and 0.9 (`data/borderline.json`) |

@@ -1,9 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
-    if env::var_os("CARGO_FEATURE_SM120").is_none() {
-        return;
-    }
     // D1_ARCH=sm87 builds for the Jetson Orin (ARM, CUDA 12.6): SM87 alone, CUDA 12 libraries and, in place of the
     // SM120a FP8 and NVFP4 units, stubs that fail (the engine selects INT8 there and refuses FP8 before loading).
     println!("cargo:rerun-if-env-changed=D1_ARCH");
@@ -19,16 +16,14 @@ fn main() {
     println!("cargo:rerun-if-changed=text.cu");
     println!("cargo:rerun-if-changed=swiglu.cu");
     let mut sources = vec![if orin { "sm120_stubs.cu" } else { "projections.cu" }];
-    if env::var_os("CARGO_FEATURE_NATIVE").is_some() {
-        sources.extend(["text.cu", "int8.cu"]);
-        sources.push(if orin { "bf16.cu" } else { "nvfp4.cu" });
-        println!("cargo:rerun-if-changed=int8.cu");
-        println!("cargo:rerun-if-changed=bf16.cu");
-        println!("cargo:rerun-if-changed=sm120_stubs.cu");
-        println!("cargo:rerun-if-changed=nvfp4.cu");
-        println!("cargo:rerun-if-changed=vision.cu");
-        println!("cargo:rerun-if-changed=audio.cu");
-    }
+    sources.extend(["text.cu", "int8.cu"]);
+    sources.push(if orin { "bf16.cu" } else { "nvfp4.cu" });
+    println!("cargo:rerun-if-changed=int8.cu");
+    println!("cargo:rerun-if-changed=bf16.cu");
+    println!("cargo:rerun-if-changed=sm120_stubs.cu");
+    println!("cargo:rerun-if-changed=nvfp4.cu");
+    println!("cargo:rerun-if-changed=vision.cu");
+    println!("cargo:rerun-if-changed=audio.cu");
     for source in sources {
         let obj = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{source}.o"));
         // Portable kernels cover SM80+. The desktop CUTLASS paths run on SM120.
@@ -61,10 +56,8 @@ fn main() {
         assert!(status.success(), "CUDA compilation failed");
         println!("cargo:rustc-link-arg={}", obj.display());
     }
-    if env::var_os("CARGO_FEATURE_NATIVE").is_some() {
-        println!("cargo:rustc-link-arg=-l:libcublas.so.{cuda}");
-        println!("cargo:rustc-link-arg=-l:libcublasLt.so.{cuda}");
-    }
+    println!("cargo:rustc-link-arg=-l:libcublas.so.{cuda}");
+    println!("cargo:rustc-link-arg=-l:libcublasLt.so.{cuda}");
     println!("cargo:rustc-link-arg=-l:libcudart.so.{cuda}");
     println!("cargo:rustc-link-arg=-lstdc++");
     println!("cargo:rustc-link-arg=-lc");

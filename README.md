@@ -1,20 +1,14 @@
 ![d1-serve-fast: fast multimodal inference on one GPU](docs/banner.png)
 
-A fast HTTP server for [LiquidAI d1-2B](https://huggingface.co/LiquidAI/d1-2B) and
-[d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) on one NVIDIA GPU. It loads the checkpoint's own
-`trust_remote_code` model and engine, so prompts, picture and audio processing, the API and the answers stay the
-checkpoint's. It replaces what the profile showed was slow.
+A fast Rust and CUDA inference server for [LiquidAI d1-2B](https://huggingface.co/LiquidAI/d1-2B) and
+[d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) on NVIDIA GPUs, from Jetson Orin Nano to Blackwell.
 
-d1 answers typed questions about a text, a picture or, with d1-Omni-2B, an audio clip, in one forward pass (`noul`,
-`choice`, `score`, span reads), with nothing decoded; d1-Omni-2B also takes a question spoken. On an RTX PRO 2000 this server spends 2–8× less time on them than the checkpoint's engine with
-FP8, and its decisions stay about as close to the unquantized model as before.
+Text, images, video and audio. Multiple decisions in a single forward pass. No Python or PyTorch required.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
   <img src="docs/speed-light.svg" width="820" alt="How many times faster than the checkpoint's engine with FP8, the server's own time: short text 8.1 times (57 to 7 ms), 829 tokens 2.4 times, 3,187 tokens 3.5 times, 12,568 tokens 3.0 times, a 1920 by 1080 picture 2.2 times.">
 </picture>
-
-See the [desktop Rust experiment](rust/README.md) for GPU weight loading, file-backed vocabulary rows and compact answer scoring.
 
 ## Speed
 
@@ -75,6 +69,8 @@ d1-Omni-2B against its own engine: 62 spoken clips in six languages, 0 flips (al
 the question spoken, 0; the 200 texts, 0; the borderline set, 43, all where its engine gives 0.495–0.551
 ([results/d1-omni-2b](results/d1-omni-2b)).
 
+On [Typed Decisions](results/typed-decisions.md), d1-2B in FP8 matched the reference label on 1,250 of 2,000 decisions (62.5%).
+
 ## Quick start
 
 ```sh
@@ -88,11 +84,6 @@ For audio, d1-Omni-2B instead:
 hf download LiquidAI/d1-Omni-2B --local-dir models/d1-Omni-2B
 D1_MODEL=d1-Omni-2B docker compose -f docker/compose.yaml up -d --build
 ```
-
-The server answers once the CUDA graphs for short texts are captured; the other request shapes then compile in the
-background, between requests, and `/health` says `warming` until they are done (`ok`). From an empty compile cache
-that takes about 20 minutes on the RTX PRO 2000; with the cache in the `d1-cache` volume a restart takes a few. A
-request of a shape not compiled yet waits for its compile.
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -d '{
@@ -112,9 +103,6 @@ curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -
 }'
 ```
 
-Without Docker: Python 3.12, a CUDA 13 driver, and the packages pinned in [docker/Dockerfile](docker/Dockerfile),
-then `python -m d1_serve_fast --checkpoint models/d1-2B --port 8080 --fast-pictures` (or `models/d1-Omni-2B`).
-
 ## API
 
 `POST /v1/systemone`, or `/decisions/v1/systemone` as in [Liquid's API](https://docs.liquid.ai/lfm/models/d1), takes
@@ -130,53 +118,76 @@ options. A request too large for the GPU's memory gets `503`.
 
 ## Options
 
-| Flag | Default | |
+Set these variables in `.env` or pass them to Docker Compose. Check `GET /health` for the active settings.
+
+```sh
+D1_MEMORY=balanced D1_MAX_TOKENS=32768 docker compose -f docker/compose.yaml up -d
+```
+
+### Model and GPU
+
+| Variable | Default | What it does |
 | --- | --- | --- |
-| `--fast-pictures` | off | Picture downscaling on four threads, the processor's resize and normalization on the GPU |
-| `--graph-max-tokens` | [by GPU](docs/design.md#settings-by-gpu) | Longest lone text that replays a CUDA graph |
-| `--adaptive-batching` | off | RTX PRO 2000 Blackwell with max batch 4. Overrides fixed wait with 0–1 ms after dequeue ([measurements](results/rtx2000-short-text.md#adaptive-batching)) |
-| `--batch-wait-ms` | 0.5 on RTX PRO 2000 Blackwell, 0 elsewhere | Time to collect a batch when a request arrives alone ([measurements](results/rtx2000-short-text.md)) |
-| `--max-batch` | 4 | Requests answered in one pass, and packed into one CUDA graph |
-| `--graph-buckets` | [by GPU](docs/design.md#settings-by-gpu) | Token lengths of the CUDA graphs |
-| `--mlp-halves-above` | [by GPU](docs/design.md#settings-by-gpu) | An MLP input of more tokens runs in two halves; 0 never |
-| `--cpu-threads` | 4 | PyTorch's CPU threads and the picture resize threads |
-| `--quant` | `row` | FP8 scale per `row` or per `tensor`, `int8` (W8A8, for Ampere and Jetson Orin), or `none` for BF16; lowered to what the GPU runs |
-| `--no-graphs`, `--no-warm`, `--compile none` | | Turn off CUDA graphs, the startup warm-up, compilation |
-| `--fp4 mlp`, `--fp8-attention`, `--vision-fp8` | off | Experiments; see [why they are off](docs/design.md#tested-and-left-off) |
+| `D1_MODEL` | `d1-2B` | Checkpoint directory under `models/`. Use `d1-Omni-2B` for audio. |
+| `D1_GPU` | `0` | Select the GPU by index or UUID. |
+| `D1_PRECISION` | `auto` | FP8 on SM120, INT8 elsewhere. Override with `bf16`, `int8` or `fp8` (SM120 only). |
+| `D1_NVFP4_MLP` | `0` | Set to `1` for NVFP4 MLP layers with the FP8 engine on SM120. |
+| `D1_IMAGE` | `wombat/d1-serve-fast:current` | Docker image tag. |
+
+### Memory
+
+`D1_MEMORY=auto` keeps as much as possible on the GPU. If VRAM is tight, it moves the vocabulary to RAM first, then streams layer weights as needed. On Orin, it defaults to `gpu` unless you set a VRAM budget.
+
+| Manual mode | What lives in RAM |
+| --- | --- |
+| `gpu` | Nothing. All weights stay on the GPU. |
+| `fast` | Vocabulary |
+| `balanced` | Vocabulary and projection weights for 12 layers |
+| `minimal` | Vocabulary and projection weights for 24 layers |
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `D1_RAM_LAYERS` | By mode | Stream projection weights for 0–24 layers. Any positive value also moves the vocabulary to RAM. |
+| `D1_VRAM_MIB` | `0` | Limit GPU buffers to this many MiB. `0` leaves them uncapped. |
+| `D1_IDLE_SECS` | `0` on GPU, `10` with offload | Free temporary buffers after this many idle seconds. Weights stay loaded. `0` disables the timer. |
+| `D1_MLP_CHUNK_SIZE` | `8192` on GPU, `2048` with offload | Tokens per MLP chunk. Smaller chunks use less VRAM. Use multiples of 128 up to 128000. |
+
+### Inference
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `D1_MAX_TOKENS` | `128000` | Token limit per question set and per GPU pass, including prompt formatting. |
+| `D1_MAX_BATCH` | `4` | Maximum sequences per GPU pass. |
+| `D1_BATCH_WAIT_MS` | Adaptive | Wait 0 or 1 ms based on recent traffic. Set a fixed delay in ms or `0` to skip waiting. |
+| `D1_GRAPHS` | `1` | Replay CUDA graphs. |
+| `D1_WARMUP` | `0` | Warm up short text requests at startup. |
+| `D1_PREFIX_CACHE` | `1` | Reuse the first two convolution layers’ outputs for a shared text prefix. |
+| `D1_PREFIX_CACHE_TOKENS` | `8192` | Maximum cached prefix length. Use multiples of 128 starting at 512. |
+
+### Vision and audio
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `D1_VISION` | `lazy` | Load the vision encoder on first use (`lazy`), at startup (`preload`) or never (`off`). |
+| `D1_AUDIO` | `lazy` | Same options for the Omni audio encoder. |
+| `D1_VISION_INT8` | By GPU | Quantize all projections (`1`), none (`0`) or a comma-separated selection of `in`, `qkv`, `out`, `gateup`, `down`. |
 
 ## How it works
 
-In short (details, measurements and sources in [docs/design.md](docs/design.md)):
-
-- FP8 weights and activations with a scale per row, and the linears that read one input fused into one matmul.
-- The language model and the vision encoder compiled, and every request shape compiled at startup: short texts
-  before the server answers, the rest in the background.
-- Settings measured per GPU in [one table](docs/design.md#settings-by-gpu); on the RTX PRO 2000 a long input's MLP
-  runs in two halves, where torch's FP8 matmul for it is a third slower.
-- One-question texts replay CUDA graphs, and up to four that arrive together are packed back to back into one
-  graph, each its own segment.
-- The last two layers run only for the last tokens when only the last token's answer is read.
-- Only the answer options' logits are computed, not the vocabulary's.
-- Pictures go through the vision encoder one at a time, without a CPU–GPU sync mid-forward; d1-Omni-2B's audio
-  encoder is compiled too, and its clips and spoken questions are warmed up at startup.
-- Fixed on the way: in a batch of different lengths, FP8 turned an all-zero padded row into NaN, which reached the
-  real answers.
+- Rust loads the checkpoint and runs [CUDA kernels selected for the GPU](rust/README.md#gpu-selection).
+- Projections that share an input run as one matrix multiplication.
+- The server batches requests automatically and replays CUDA graphs.
+- The last two layers can skip tokens that don't contribute to the answer.
+- The engine scores only the answer options it needs.
+- The vision and audio encoders load on first use.
 
 ## Requirements and limits
 
-- An NVIDIA GPU from Ampere on, on Linux (PyTorch's FlashAttention 2). FP8 needs FP8 tensor cores (Ada, Hopper,
-  Blackwell); on an older GPU the server falls back to BF16, and to a scale per tensor where torch has no rowwise
-  FP8 matmul, and says so at startup. Tested on an H100, an RTX 4090, an A40 and an RTX PRO
-  2000 ([Speed](#speed)).
-- A Jetson Orin with JetPack 6: [docker/Dockerfile.jetson](docker/Dockerfile.jetson). On an 8 GB Orin Nano the model in
-  BF16 leaves little memory; `--quant int8` halves the language model's weights.
-- About 3 GB of GPU memory at rest, plus room for the longest request or batch.
-- d1-Omni-2B: one clip a request, WAV only (MP3, FLAC or OGG converted before). The picture tower and the audio
-  encoder stay BF16.
-- Batches of up to `--max-batch` requests. Graphs serve one-question texts; anything else runs the compiled engine.
-- Waiting requests run shortest first, and a request joins a batch only if it is short or at most twice as long as
-  the batch's first, so a long document is not padded together with short texts. A batch that cannot be packed into
-  a graph (pictures, several questions) runs padded to its longest row.
+- Linux and an NVIDIA GPU with compute capability 8.0 or newer.
+- Desktop builds need a CUDA 13 compatible driver. For Jetson Orin, use JetPack 6 and the SM87 build.
+- Docker Compose with NVIDIA GPU support for the quick start.
+- Up to 128,000 tokens per question set, including the formatted prompt, subject to available GPU memory.
+- Up to four sequences per GPU pass. Larger request arrays are split automatically.
 
 ## License
 

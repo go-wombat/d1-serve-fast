@@ -94,9 +94,8 @@ impl Drop for Audio {
     }
 }
 impl Audio {
-    pub(super) fn load(path: &CString, stream: P, frames: usize) -> Self {
-        let f = File(unsafe { gpu::weights_open(path.as_ptr()) });
-        assert!(!f.0.is_null(), "cannot open audio checkpoint");
+    pub(super) fn load(path: &Path, stream: P, frames: usize) -> Self {
+        let f = Checkpoint::open(path).expect("cannot open audio checkpoint");
         let mut handle = null_mut();
         unsafe { check(blas_open(&mut handle, stream)) }
         let affine = |name: &str, shape: &[usize]| Affine {
@@ -140,7 +139,7 @@ impl Audio {
                 up: w("feed_forward.w3", &[1792, 768]),
                 down: w("feed_forward.w2", &[768, 1792]),
             });
-            unsafe { gpu::discard_pages(f.0) }
+            f.discard_pages();
         }
         Self {
             handle,

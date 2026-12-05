@@ -18,7 +18,7 @@ RUN echo 'f0bf043299db9e3caacb435a712fc541fbb07df613c4b893e8b77e67baf3adbe  /tmp
     && make -j8 ffmpeg ffprobe && cp ffmpeg ffprobe /usr/local/bin/
 WORKDIR /src
 COPY rust/ ./
-RUN RUSTFLAGS="-L native=$LD_LIBRARY_PATH" cargo build --release --locked --features native --bin d1-text \
+RUN RUSTFLAGS="-L native=$LD_LIBRARY_PATH" cargo build --release --locked --bin d1-text \
     && sh package-runtime.sh /rootfs
 
 FROM scratch

@@ -3,24 +3,29 @@ mod audio;
 pub use audio::Clip;
 mod input;
 mod media;
+mod offload;
+mod settings;
 mod vision;
+use offload::{Pager, Vocabulary};
+pub use settings::SETTINGS;
 use crate::{gpu, projections};
-use gpu::Precision;
-use gpu::{cudaMalloc, cudaMemcpyAsync, cudaStreamSynchronize};
+use gpu::{cudaMemcpyAsync, cudaStreamSynchronize, Checkpoint, Device, Precision};
 pub use input::Sequence;
 use input::VOCAB;
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    ffi::{c_void, CString},
+    ffi::c_void,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     ptr::null_mut,
 };
 pub use vision::Picture;
 type P = *mut c_void;
 pub const MAX: usize = 128_000;
 const MLP_ROWS: usize = 8192;
+const CONV_ROWS: usize = 4096;
+const CONV_HISTORY: usize = 6;
 pub const MAX_LOGITS: usize = 262144;
 const HIDDEN_BYTES: usize = 2048 * size_of::<u16>();
 
@@ -40,6 +45,7 @@ extern "C" {
     ) -> i32;
     fn text_int8(m: i32, x: P, gain: P, gate: bool, q: P, sc: P, s: P);
     fn project_int8(m: i32, n: i32, k: i32, x: P, w: P, xs: P, ws: P, out: P, s: P) -> i32;
+    fn cudaSetDevice(device: i32) -> i32;
     fn text_device(sm: *mut i32) -> i32;
     fn text_rms_bf16(m: i32, x: P, gain: P, out: P, s: P);
     fn text_gate_bf16(m: i32, x: P, out: P, s: P);
@@ -79,38 +85,12 @@ extern "C" {
 fn check(status: i32) {
     assert_eq!(status, 0, "GPU operation failed");
 }
-struct Device(P);
-impl Device {
-    fn new(n: usize) -> Self {
-        let mut p = null_mut();
-        unsafe { check(cudaMalloc(&mut p, n)) };
-        Self(p)
-    }
-}
-impl Drop for Device {
-    fn drop(&mut self) {
-        unsafe { gpu::weights_free(self.0) }
-    }
-}
-struct File(P);
-impl Drop for File {
-    fn drop(&mut self) {
-        // The last tensors (the vocabulary, the projector) leave the file cache too.
-        unsafe {
-            gpu::discard_pages(self.0);
-            gpu::weights_close(self.0)
-        }
-    }
-}
-impl File {
+impl Checkpoint {
     fn tensor(&self, name: &str, shape: &[usize]) -> Device {
         self.named(&format!("model.language_model.{name}.weight"), shape)
     }
     fn named(&self, name: &str, shape: &[usize]) -> Device {
-        let key = CString::new(name).unwrap();
-        let p = unsafe { gpu::weights_upload(self.0, key.as_ptr(), shape.as_ptr(), shape.len()) };
-        assert!(!p.is_null(), "cannot load {name}");
-        Device(p)
+        unsafe { gpu::weights_upload(self, name, shape) }
     }
     fn mlp4(&self, prefix: &str, names: &[&str], n: i32, k: i32) -> Matrix {
         // Two values per byte and one scale per group of 16.
@@ -128,25 +108,10 @@ impl File {
     fn matrix(&self, prefix: &str, names: &[&str], n: i32, k: i32, precision: Precision) -> Matrix {
         let keys: Vec<_> = names
             .iter()
-            .map(|name| CString::new(format!("{prefix}.{name}.weight")).unwrap())
+            .map(|name| format!("{prefix}.{name}.weight"))
             .collect();
-        let names: Vec<_> = keys.iter().map(|s| s.as_ptr()).collect();
-        let p = unsafe {
-            gpu::weights_matrix(
-                self.0,
-                names.as_ptr(),
-                names.len(),
-                n as usize,
-                k as usize,
-                precision,
-            )
-        };
-        assert!(!p.is_null(), "cannot load {prefix}");
-        Matrix {
-            data: Device(p),
-            n,
-            k,
-        }
+        let data = unsafe { gpu::weights_matrix(self, &keys, n as usize, k as usize, precision) };
+        Matrix { data, n, k }
     }
 }
 struct Matrix {
@@ -167,7 +132,7 @@ struct Block {
     norms: [Device; 4],
 }
 impl Block {
-    fn load(f: &File, i: usize, kind: &str, precision: Precision, nvfp4: bool) -> Self {
+    fn load(f: &Checkpoint, i: usize, kind: &str, precision: Precision, nvfp4: bool) -> Self {
         let prefix = format!("layers.{i}");
         let weight = |name: &str, shape: &[usize]| f.tensor(&format!("{prefix}.{name}"), shape);
         let mat = |names: &[&str], n, k| {
@@ -235,13 +200,13 @@ struct Nvfp4 {
 }
 impl Nvfp4 {
     const WORK: usize = 32 << 20;
-    fn new() -> Self {
+    fn new(tile: usize) -> Self {
         let mut handle = null_mut();
         unsafe { check(cublasLtCreate(&mut handle)) };
-        // The largest MLP input is 7680 wide. MLP_ROWS is a multiple of the 128-row scale tile.
+        // The largest MLP input is 7680 wide. The chunk is a multiple of the 128-row scale tile.
         Self {
             handle,
-            packed: Device::new(MLP_ROWS * 7680 * 9 / 16),
+            packed: Device::new(tile * 7680 * 9 / 16),
         }
     }
 }
@@ -253,9 +218,29 @@ impl Drop for Nvfp4 {
     }
 }
 
+fn mlp_chunk(compact: bool) -> usize {
+    SETTINGS.chunk.unwrap_or(if compact { 2048 } else { MLP_ROWS })
+}
+
+fn capacity(rows: usize, compact: bool) -> usize {
+    if compact { rows.next_multiple_of(512) } else { rows.next_power_of_two() }.min(MAX)
+}
+
+// The placement estimate and the actual allocations use the same buffer sizes.
+fn workspace(n: usize, tile: usize, compact: bool, precision: Precision) -> [usize; 5] {
+    let tile = n.min(tile);
+    let conv = if compact { n.min(CONV_ROWS + CONV_HISTORY) } else { n };
+    let width = if precision == Precision::Bf16 { 2 } else { 1 };
+    [
+        n * HIDDEN_BYTES,
+        n * HIDDEN_BYTES,
+        (conv * 6144).max(n * 3088).max(tile * 15360) * 2,
+        (n * 2048).max(tile * 7680) * width,
+        n * 4,
+    ]
+}
+
 // Only the first two convolutions are independent of the questions.
-// Bound the extra device storage to 32 MiB and keep one text prefix.
-const PREFIX_LIMIT: usize = 8192;
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Prefix {
     None,
@@ -276,10 +261,15 @@ struct GraphKey {
 pub struct Engine {
     stream: P,
     graphs: HashMap<GraphKey, P>,
-    path: CString,
+    path: PathBuf,
     vision: Option<vision::Vision>,
     audio: Option<audio::Audio>,
-    table: Device,
+    table: Vocabulary,
+    pager: Option<Pager>,
+    pub tile: usize,
+    pub compact: bool,
+    pub ram_layers: usize,
+    pub idle_secs: u64,
     norm: Device,
     layers: Vec<Block>,
     ids: Device,
@@ -348,7 +338,10 @@ impl Engine {
     pub fn load(dir: &Path) -> Self {
         let nvfp4 = std::env::var("D1_NVFP4_MLP").as_deref() == Ok("1");
         let mut sm = 0;
-        unsafe { check(text_device(&mut sm)) };
+        unsafe {
+            check(cudaSetDevice(SETTINGS.gpu));
+            check(text_device(&mut sm));
+        }
         assert!(
             sm >= 80,
             "d1 needs NVIDIA compute capability 8.0 or later, found SM{sm}"
@@ -384,18 +377,27 @@ impl Engine {
                 && cfg["use_sandwich_norm"] == true,
             "expected LiquidAI d1-2B"
         );
-        let path =
-            CString::new(dir.join("model.safetensors").as_os_str().as_encoded_bytes()).unwrap();
-        let f = File(unsafe { gpu::weights_open(path.as_ptr()) });
-        assert!(!f.0.is_null(), "cannot open checkpoint");
+        let path = dir.join("model.safetensors");
+        let f = Checkpoint::open(&path).expect("cannot open checkpoint");
+        let omni = config["audio_encoder_config"].is_object();
+        assert!(omni || SETTINGS.audio != "preload", "D1_AUDIO=preload requires d1-Omni-2B");
+        let (compact, ram_layers) = offload::placement(&f, precision, nvfp4);
+        let tile = mlp_chunk(compact);
+        let idle_secs = SETTINGS.idle_secs.unwrap_or(if compact { 10 } else { 0 });
+        eprintln!("d1 GPU {}, compact={compact}, RAM layers={ram_layers}, MLP chunk={tile}", SETTINGS.gpu);
+        let mut pager = Pager::new(ram_layers, precision, nvfp4);
+        let table = Vocabulary::load(&f, compact);
         let layers = cfg["layer_types"]
             .as_array()
             .unwrap()
             .iter()
             .enumerate()
             .map(|(i, k)| {
-                let layer = Block::load(&f, i, k.as_str().unwrap(), precision, nvfp4);
-                unsafe { gpu::discard_pages(f.0) };
+                let mut layer = Block::load(&f, i, k.as_str().unwrap(), precision, nvfp4);
+                if let Some(p) = &mut pager {
+                    unsafe { p.store(i, &mut layer) };
+                }
+                f.discard_pages();
                 layer
             })
             .collect();
@@ -405,7 +407,7 @@ impl Engine {
         if precision == Precision::Bf16 {
             unsafe { check(blas_open(&mut blas, stream)) };
         }
-        Self {
+        let mut engine = Self {
             sm,
             precision,
             blas,
@@ -415,20 +417,56 @@ impl Engine {
             vision: None,
             audio: None,
             layers,
-            table: f.tensor("embed_tokens", &[VOCAB as usize, 2048]),
+            table,
+            pager,
+            tile,
+            compact,
+            ram_layers,
+            idle_secs,
             norm: f.tensor("embedding_norm", &[2048]),
             ids: Device::new(size_of::<u32>() * input::words(MAX, MAX_LOGITS)),
-            capacity: 512,
-            saved: Device(null_mut()),
+            capacity: 0,
+            saved: Device::view(null_mut()),
             prefix: Vec::new(),
-            h: Device::new(512 * HIDDEN_BYTES),
-            wide: Device::new(512 * 15360 * 2),
-            tmp: Device::new(512 * HIDDEN_BYTES),
-            q: Device::new(512 * 7680 * if precision == Precision::Bf16 { 2 } else { 1 }),
-            scale: Device::new(512 * 4),
+            h: Device::view(null_mut()),
+            wide: Device::view(null_mut()),
+            tmp: Device::view(null_mut()),
+            q: Device::view(null_mut()),
+            scale: Device::view(null_mut()),
             scratch: Device::new(if nvfp4 { Nvfp4::WORK } else { 1 << 20 }),
-            nvfp4: nvfp4.then(Nvfp4::new),
+            nvfp4: nvfp4.then(|| Nvfp4::new(tile)),
             logits: Device::new(MAX_LOGITS * 4),
+        };
+        engine.reserve(512);
+        if SETTINGS.vision == "preload" {
+            engine.vision = Some(vision::Vision::load(&engine.path, stream, 16, &engine.vision_int8()));
+        }
+        if SETTINGS.audio == "preload" {
+            engine.audio = Some(audio::Audio::load(&engine.path, stream, 8));
+        }
+        if SETTINGS.warmup {
+            engine.warmup();
+        }
+        engine
+    }
+
+    // Capture the common short text shapes with and without suffix pruning.
+    fn warmup(&mut self) {
+        for rows in (48usize..=128).step_by(16) {
+            let len = rows.min(SETTINGS.max_tokens);
+            let mut seq = Sequence {
+                tokens: vec![[0, 1]; len],
+                reads: vec![[0, 0]],
+                ..Sequence::default()
+            };
+            self.logits(&[&seq]);
+            if len > 16 {
+                seq.reads[0][0] = (len - 1) as u32;
+                self.logits(&[&seq]);
+            }
+            if len == SETTINGS.max_tokens {
+                break;
+            }
         }
     }
     unsafe fn convert(&self, rows: i32, x: P, gain: P) {
@@ -498,7 +536,10 @@ impl Engine {
         let (h, tmp, wide, q) = (self.h.0, self.tmp.0, self.wide.0, self.q.0);
         let bf16 = self.precision == Precision::Bf16;
         if !key.has_media {
-            text_embed(rows, self.ids.0, self.table.0, h, s);
+            text_embed(rows, self.ids.0, self.table.data.0, h, s);
+        }
+        if let Some(p) = &self.pager {
+            p.first(s);
         }
         // Two seven-tap convolutions need 12 preceding rows. Keep 16 for alignment.
         let overlap_start = match key.prefix {
@@ -506,6 +547,9 @@ impl Engine {
             _ => 0,
         };
         for (i, l) in self.layers.iter().enumerate() {
+            if let Some(p) = &self.pager {
+                p.begin(2 * i, s);
+            }
             if i == 2 {
                 match key.prefix {
                     Prefix::Save(n) => {
@@ -530,28 +574,48 @@ impl Engine {
                 skip
             };
             let input_rows = rows - input_start;
-            self.convert(
-                input_rows,
-                h.byte_add(input_start as usize * HIDDEN_BYTES),
-                l.norms[0].0,
-            );
-            self.project(input_rows, &l.input, wide, None);
             let mixed = if bf16 { q } else { tmp };
-            match &l.mix {
-                Mixer::Conv(w) => {
-                    text_conv(input_rows, wide, w.0, self.ids.0, input_start, mixed, s)
+            let chunk = if self.compact && matches!(l.mix, Mixer::Conv(_)) {
+                CONV_ROWS as i32
+            } else {
+                input_rows
+            };
+            // A convolution needs six earlier rows. Work backwards so the next
+            // tile overwrites the incomplete results at the left edge.
+            let mut end = input_rows;
+            while end > 0 {
+                let first = (end - chunk).max(0);
+                let lo = (first - CONV_HISTORY as i32).max(0);
+                let n = end - lo;
+                self.convert(
+                    n,
+                    h.byte_add((input_start + lo) as usize * HIDDEN_BYTES),
+                    l.norms[0].0,
+                );
+                self.project(n, &l.input, wide, None);
+                match &l.mix {
+                    Mixer::Conv(w) => text_conv(
+                        n,
+                        wide,
+                        w.0,
+                        self.ids.0,
+                        input_start + lo,
+                        mixed.byte_add(lo as usize * HIDDEN_BYTES),
+                        s,
+                    ),
+                    Mixer::Attention { q, k, sliding } => text_attention(
+                        n,
+                        wide,
+                        q.0,
+                        k.0,
+                        self.ids.0,
+                        *sliding as i32,
+                        output_start,
+                        mixed,
+                        s,
+                    ),
                 }
-                Mixer::Attention { q, k, sliding } => text_attention(
-                    input_rows,
-                    wide,
-                    q.0,
-                    k.0,
-                    self.ids.0,
-                    *sliding as i32,
-                    output_start,
-                    mixed,
-                    s,
-                ),
+                end = first;
             }
             let output_rows = rows - output_start;
             let output_h = h.byte_add(output_start as usize * HIDDEN_BYTES);
@@ -560,9 +624,13 @@ impl Engine {
             }
             self.project(output_rows, &l.output, tmp, None);
             text_residual(output_rows, output_h, tmp, l.norms[1].0, s);
+            if let Some(p) = &self.pager {
+                p.end(2 * i, s);
+                p.begin(2 * i + 1, s);
+            }
             // Only the mixer needs all rows at once. Reuse its scratch for each MLP tile.
-            for offset in (0..output_rows as usize).step_by(MLP_ROWS) {
-                let n = MLP_ROWS.min(output_rows as usize - offset) as i32;
+            for offset in (0..output_rows as usize).step_by(self.tile) {
+                let n = self.tile.min(output_rows as usize - offset) as i32;
                 let dst = output_h.byte_add(offset * HIDDEN_BYTES);
                 self.convert(n, dst, l.norms[2].0);
                 self.project(n, &l.up, wide, self.nvfp4.as_ref());
@@ -570,12 +638,15 @@ impl Engine {
                 self.project(n, &l.down, tmp, self.nvfp4.as_ref());
                 text_residual(n, dst, tmp, l.norms[3].0, s);
             }
+            if let Some(p) = &self.pager {
+                p.end(2 * i + 1, s);
+            }
         }
         text_readout(
             rows,
             h,
             self.norm.0,
-            self.table.0,
+            self.table.data.0,
             self.ids.0,
             self.logits.0,
             s,
@@ -596,37 +667,36 @@ impl Engine {
         self.graphs.insert(key, exec);
         exec
     }
+    pub fn can_trim(&self) -> bool {
+        self.capacity >= 8192 && (self.compact || self.idle_secs > 0)
+    }
+
+    pub fn trim_workspace(&mut self) {
+        if self.can_trim() {
+            self.reserve(512);
+        }
+    }
+
     fn reserve(&mut self, m: usize) {
-        if m <= self.capacity {
+        if m <= self.capacity && !(self.can_trim() && m <= 512) {
             return;
         }
-        // Captured graphs retain device addresses. Retire them before growing.
+        // Captured graphs retain device addresses. Retire them before resizing.
         for (_, g) in self.graphs.drain() {
             unsafe {
                 check(cudaGraphExecDestroy(g));
             }
         }
-        if self.capacity < PREFIX_LIMIT {
-            self.saved = Device(null_mut());
+        if self.capacity < SETTINGS.prefix_tokens || m < self.capacity {
+            self.saved = Device::view(null_mut());
             self.prefix.clear();
         }
-        let n = m.next_power_of_two().min(MAX);
-        let tile = n.min(MLP_ROWS);
-        for buf in [&mut self.h, &mut self.tmp, &mut self.wide, &mut self.q] {
-            *buf = Device(null_mut());
+        let n = capacity(m, self.compact);
+        for buf in [&mut self.h, &mut self.tmp, &mut self.wide, &mut self.q, &mut self.scale] {
+            *buf = Device::view(null_mut());
         }
-        self.h = Device::new(n * HIDDEN_BYTES);
-        self.tmp = Device::new(n * HIDDEN_BYTES);
-        self.wide = Device::new((n * 6144).max(tile * 15360) * 2);
-        self.q = Device::new(
-            (n * 2048).max(tile * 7680)
-                * if self.precision == Precision::Bf16 {
-                    2
-                } else {
-                    1
-                },
-        );
-        self.scale = Device::new(n * 4);
+        [self.h, self.tmp, self.wide, self.q, self.scale] =
+            workspace(n, self.tile, self.compact, self.precision).map(Device::new);
         self.capacity = n;
     }
     fn suffix_start(&self, rows: usize, seqs: &[&Sequence]) -> i32 {
@@ -657,7 +727,7 @@ impl Engine {
 
     fn embed_media(&mut self, rows: i32, seqs: &[&Sequence]) {
         // Media graphs start after embedding so replay preserves projected rows.
-        unsafe { text_embed(rows, self.ids.0, self.table.0, self.h.0, self.stream) };
+        unsafe { text_embed(rows, self.ids.0, self.table.data.0, self.h.0, self.stream) };
         let mut base = 0;
         for seq in seqs {
             for (row, picture) in &seq.pictures {
@@ -690,7 +760,7 @@ impl Engine {
         let shared = seq
             .tokens
             .iter()
-            .take(PREFIX_LIMIT)
+            .take(SETTINGS.prefix_tokens)
             .take_while(|row| row[1] == 0)
             .count();
         let n = shared / 128 * 128;
@@ -701,7 +771,7 @@ impl Engine {
             return Prefix::Reuse(n);
         }
         if self.saved.0.is_null() {
-            self.saved = Device::new(self.capacity.min(PREFIX_LIMIT) * HIDDEN_BYTES);
+            self.saved = Device::new(self.capacity.min(SETTINGS.prefix_tokens) * HIDDEN_BYTES);
         }
         self.prefix.clear();
         self.prefix.extend_from_slice(&seq.tokens[..n]);
@@ -719,7 +789,7 @@ impl Engine {
             suffix_start: self.suffix_start(rows, seqs),
             prefix: self.text_prefix(seqs),
         };
-        let graph = self.graph(key);
+        let graph = SETTINGS.graphs.then(|| self.graph(key));
         let mut logits = vec![0f32; read_count];
         // Both host buffers live until the stream finishes the copies.
         unsafe {
@@ -735,7 +805,11 @@ impl Engine {
             self.embed_media(key.rows, seqs);
         }
         unsafe {
-            check(cudaGraphLaunch(graph, self.stream));
+            if let Some(graph) = graph {
+                check(cudaGraphLaunch(graph, self.stream));
+            } else {
+                self.forward(key);
+            }
             check(cudaMemcpyAsync(
                 logits.as_mut_ptr().cast(),
                 self.logits.0,

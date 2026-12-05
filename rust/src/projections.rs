@@ -24,8 +24,7 @@ extern "C" {
 /// # Safety
 /// Supply contiguous, aligned CUDA buffers for m BF16 rows of width 2048,
 /// optional BF16 gain, FP8 output and m FP32 scales on the given stream.
-#[no_mangle]
-pub unsafe extern "C" fn quantize_rows(
+pub(super) unsafe fn quantize_rows(
     m: i32,
     x: Ptr,
     gain: Ptr,
@@ -41,8 +40,7 @@ pub unsafe extern "C" fn quantize_rows(
 /// X and W are contiguous E4M3 matrices [m,k] and [n,k]. Supply FP32
 /// row scales (X padded to a tile), BF16 Y [m,n] and private scratch.
 /// All allocations must outlive the queued work and any graph replays.
-#[no_mangle]
-pub unsafe extern "C" fn project(
+pub(super) unsafe fn project(
     m: i32,
     n: i32,
     k: i32,

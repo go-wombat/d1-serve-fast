@@ -2,7 +2,7 @@
 mod boxes;
 mod prompt;
 mod values;
-use d1_rows::native::{Engine, MAX, MAX_LOGITS};
+use d1_rows::native::{Engine, MAX_LOGITS, SETTINGS};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Bytes, server::conn::http1, service::service_fn, Method};
 use hyper_util::rt::TokioIo;
@@ -15,8 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
-
-const MAX_BATCH: usize = 4;
 
 fn infer(engine: &mut Engine, prompt: &Prompt, requests: &[Request]) -> Vec<(Value, usize)> {
     let seqs: Vec<_> = requests
@@ -31,9 +29,9 @@ fn infer(engine: &mut Engine, prompt: &Prompt, requests: &[Request]) -> Vec<(Val
         let (mut tokens, mut reads) = (0, 0);
         let mut packed = vec![];
         for &(_, s) in &seqs[start..] {
-            if tokens + s.tokens.len() > MAX
+            if tokens + s.tokens.len() > SETTINGS.max_tokens
                 || reads + s.reads.len() > MAX_LOGITS
-                || packed.len() == MAX_BATCH
+                || packed.len() == SETTINGS.max_batch
             {
                 break;
             }
@@ -64,7 +62,7 @@ fn infer(engine: &mut Engine, prompt: &Prompt, requests: &[Request]) -> Vec<(Val
 /// A request a connection hands to the batching loop, with the channel for its status, body and batch size.
 enum Call {
     Health,
-    Ask(String),
+    Ask(Value),
 }
 type Answer = (u16, Value, Option<usize>);
 struct Job {
@@ -84,7 +82,8 @@ async fn handle(
         None
     } else {
         let body = Limited::new(req.into_body(), 43_000_000).collect().await;
-        match body.map(|b| String::from_utf8(b.to_bytes().to_vec())) {
+        match body.map(|b| serde_json::from_slice(&b.to_bytes())) {
+            Ok(Ok(Value::Array(items))) => return batch(items, &jobs).await,
             Ok(Ok(body)) => Some(Call::Ask(body)),
             _ => {
                 return Ok(response((
@@ -101,6 +100,40 @@ async fn handle(
     let (done, answer) = oneshot::channel();
     let _ = jobs.send(Job { call, done });
     Ok(response(answer.await?))
+}
+
+// Feed the existing queue in bounded groups. Each receiver keeps its input position.
+async fn batch(
+    items: Vec<Value>,
+    jobs: &mpsc::UnboundedSender<Job>,
+) -> Result<hyper::Response<Full<Bytes>>, oneshot::error::RecvError> {
+    if items.is_empty() {
+        return Ok(response((400, json!({"error":"Empty batch"}), None)));
+    }
+    let mut results = Vec::with_capacity(items.len());
+    let mut largest = 1;
+    let mut items = items.into_iter();
+    while items.len() > 0 {
+        let mut pending = Vec::new();
+        for item in items.by_ref().take(SETTINGS.max_batch) {
+            let (done, answer) = oneshot::channel();
+            let _ = jobs.send(Job {
+                call: Call::Ask(item),
+                done,
+            });
+            pending.push(answer);
+        }
+        for answer in pending {
+            let (status, mut value, size) = answer.await?;
+            if status != 200 {
+                value["index"] = json!(results.len());
+                return Ok(response((status, value, None)));
+            }
+            largest = largest.max(size.unwrap_or(1));
+            results.push(value);
+        }
+    }
+    Ok(response((200, Value::Array(results), Some(largest))))
 }
 
 fn response((status, value, batch): Answer) -> hyper::Response<Full<Bytes>> {
@@ -138,6 +171,7 @@ fn serve(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
+        .enable_time()
         .build()?
         .block_on(batches(addr, engine, prompt))
 }
@@ -154,15 +188,29 @@ async fn batches(
     tokio::spawn(accept(listener, jobs));
     eprintln!("Ready: native d1 on {addr}");
     let mut recent = 0u32;
+    let idle = Duration::from_secs(engine.idle_secs);
+    let mut last_inference = Instant::now();
     loop {
         let mut asks = vec![];
-        let mut next = Some(queue.recv().await.ok_or("HTTP stopped")?);
-        let deadline = Instant::now()
-            + if recent != 0 {
-                Duration::from_millis(1)
-            } else {
-                Duration::ZERO
-            };
+        let first = if !idle.is_zero() && engine.can_trim() {
+            let remaining = idle.saturating_sub(last_inference.elapsed());
+            if remaining.is_zero() {
+                engine.trim_workspace();
+                continue;
+            }
+            match tokio::time::timeout(remaining, queue.recv()).await {
+                Ok(job) => job,
+                Err(_) => {
+                    engine.trim_workspace();
+                    continue;
+                }
+            }
+        } else {
+            queue.recv().await
+        };
+        let mut next = Some(first.ok_or("HTTP stopped")?);
+        let wait_ms = SETTINGS.wait_ms.unwrap_or(if recent != 0 { 1.0 } else { 0.0 });
+        let deadline = Instant::now() + Duration::from_secs_f64(wait_ms / 1000.);
         while let Some(job) = next {
             match job.call {
                 Call::Health => {
@@ -171,15 +219,38 @@ async fn batches(
                         json!({
                             "status": "ok",
                             "model": if prompt.omni {"d1-Omni-2B"} else {"d1"},
-                            "audio_formats": if prompt.omni {vec!["wav","mp3","ogg","flac","mp4"]} else {vec![]},
-                            "video_formats": if prompt.omni {vec!["mp4"]} else {vec![]},
+                            "audio": if prompt.omni { SETTINGS.audio } else { "off" },
+                            "vision": SETTINGS.vision,
+                            "audio_formats": if prompt.omni && SETTINGS.audio != "off" {vec!["wav","mp3","ogg","flac","mp4"]} else {vec![]},
+                            "video_formats": if SETTINGS.vision == "off" { vec![] } else { vec!["mp4","frames"] },
+                            "set_size": prompt.set_size,
+                            "batch_requests": true,
                             "precision": engine.precision(),
                             "vision_projection_precision": match engine.vision_int8().as_str() {"1" => "INT8".into(), "0" => "BF16".into(), groups => format!("INT8 {groups}")},
                             "engine": "rust",
                             "sm": engine.sm,
-                            "max_tokens": MAX,
-                            "max_batch": MAX_BATCH,
-                            "image_formats": ["jpeg", "png", "webp"],
+                            "max_tokens": SETTINGS.max_tokens,
+                            "cuda_device": SETTINGS.gpu,
+                            "memory_requested": SETTINGS.memory,
+                            "memory": match (engine.compact, engine.ram_layers) {
+                                (false, _) => "gpu",
+                                (true, 0) => "fast",
+                                (true, 12) => "balanced",
+                                (true, 24) => "minimal",
+                                _ => "custom",
+                            },
+                            "ram_layers": engine.ram_layers,
+                            "prefix_cache": SETTINGS.prefix_tokens > 0,
+                            "prefix_cache_tokens": SETTINGS.prefix_tokens,
+                            "mlp_chunk_size": engine.tile,
+                            "warmup": SETTINGS.warmup,
+                            "vram_mib": SETTINGS.vram_mib,
+                            "idle_secs": engine.idle_secs,
+                            "graphs": SETTINGS.graphs,
+                            "batch_wait_ms": SETTINGS.wait_ms,
+                            "adaptive_batching": SETTINGS.wait_ms.is_none(),
+                            "max_batch": SETTINGS.max_batch,
+                            "image_formats": if SETTINGS.vision == "off" { vec![] } else { vec!["jpeg", "png", "webp"] },
                             "question_types": ["noul", "choice", "score", "text", "number", "date", "box", "boxes"],
                             "max_boxes": boxes::LIMIT
                         }),
@@ -188,7 +259,7 @@ async fn batches(
                 }
                 Call::Ask(body) => asks.push((job.done, body)),
             }
-            if asks.len() == MAX_BATCH {
+            if asks.len() == SETTINGS.max_batch {
                 break;
             }
             // Each turn lets the connections with data waiting read their requests. Polling until the deadline keeps
@@ -236,7 +307,8 @@ async fn batches(
         recent = (recent << 1) | u32::from(clients.len() > 1);
         let start = Instant::now();
         let results = infer(engine, prompt, &requests);
-        let ms = start.elapsed().as_secs_f64() * 1000.;
+        last_inference = Instant::now();
+        let ms = last_inference.duration_since(start).as_secs_f64() * 1000.;
         for (done, (mut value, n)) in clients.into_iter().zip(results) {
             value["runtime_ms"] = json!(ms);
             value["precision"] = json!(engine.precision());
@@ -277,7 +349,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
     }
     for line in io::stdin().lock().lines() {
-        let value = match prompt.prepare(&line?) {
+        let request = serde_json::from_str(&line?).map_err(|e| e.to_string());
+        let value = match request.and_then(|v| prompt.prepare(&v)) {
             Ok(r) => infer(&mut engine, &prompt, &[r]).remove(0).0,
             Err(e) => json!({"error":e}),
         };

@@ -1,8 +1,8 @@
 # d1 desktop Rust experiment
 
-## Standalone NVIDIA text and image inference
+## Standalone NVIDIA text, image and video inference
 
-`d1-text` serves text and images over HTTP or JSON lines. The process uses Rust and CUDA throughout, including the health check. It requires neither Python nor PyTorch. It reads LiquidAI/d1-2B weights, tokenizer, configuration and calibration from the checkpoint directory. Keep that directory immutable while loading. The binary needs the NVIDIA driver, CUDA 13 runtime, cuBLAS 13 (including cuBLASLt) and system libraries.
+`d1-text` serves text, images and video over HTTP or JSON lines. The process uses Rust and CUDA throughout, including the health check. It requires neither Python nor PyTorch. It reads LiquidAI/d1-2B weights, tokenizer, configuration and calibration from the checkpoint directory. Keep that directory immutable while loading. The binary needs the NVIDIA driver, CUDA 13 runtime, cuBLAS 13 (including cuBLASLt) and system libraries.
 
 ### GPU selection
 
@@ -49,6 +49,17 @@ rust/target/release/d1-text /models/checkpoint --listen 127.0.0.1:18080
 ```
 
 POST the same JSON to `/v1/systemone` or `/decisions/v1/systemone`. GET `/health` reports engine limits. HTTP supports keep-alive. The server packs up to four sequences, isolates attention and convolution across requests, and waits up to 1 ms after recent batches. The response header `X-D1-Batch-Size` reports the largest number of clients sharing a pass for this request.
+
+Send one object for one response, or a JSON array for an ordered array of responses. The server splits large arrays into groups of up to four. An invalid item returns HTTP 400 with its zero-based `index`. The HTTP body limit is 43,000,000 bytes including base64.
+
+Each item can set `set_size`, the number of questions that share one copy of the state. The checkpoint default is 16 for d1-2B. Use any positive integer, or omit it for the default. `GET /health` reports the default and the GPU batch limit separately.
+
+```json
+[
+  {"state":"The invoice is paid.","set_size":1,"questions":{"paid":{"type":"noul","instructions":"Is the invoice paid?"}}},
+  {"videos":["data:video/mp4;base64,<encoded bytes>"],"questions":{"change":{"type":"noul","instructions":"Does the background change color?"}}}
+]
+```
 
 | Question | Native support |
 |---|---|
@@ -155,7 +166,13 @@ Add an `images` array to the same request. Supply JPEG, PNG or WebP as data URLs
 
 The first image loads the BF16 vision weights from the same checkpoint. CUDA normalizes RGB, packs patches, runs the 14 vision layers and projects each 2×2 block into one language embedding. Image requests replay the language graph after those rows have been filled. Text-only graphs still include the embedding lookup. The worker retains vision weights and reuses scratch memory. Keep the checkpoint available throughout the process lifetime.
 
-Multiple images can share a request within the context limit. The native worker supports the question types listed above. Span extraction reads the text state. Audio and video are unsupported.
+Multiple images can share a request within the context limit. Span extraction reads the text state.
+
+### Video
+
+Both d1-2B and d1-Omni-2B accept MP4 in `videos` as a data URL or as `{"content_type":"video/mp4","base64":"..."}`. MP4 decoding uses FFmpeg and ffprobe. The server reads the visual track by default. Only Omni accepts `include_audio: true` on an MP4 object.
+
+For decoded video, send `"videos":[{"fps":24,"frames":["data:image/jpeg;base64,...","data:image/jpeg;base64,..."]}]`. Supply at least two equally sized frames and their actual frame rate. The worker samples frames, pairs them and includes timestamps.
 
 ### Image coordinates
 

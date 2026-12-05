@@ -5,7 +5,7 @@ A fast Rust and CUDA inference server for [LiquidAI d1-2B](https://huggingface.c
 
 Text, images, video and audio. Multiple decisions in a single forward pass. No Python or PyTorch required.
 
-**Up to 9× faster. [Up to 11.5× less VRAM.](#gpu-memory)**
+**Up to 10× faster. [Up to 11.5× less VRAM.](#gpu-memory)**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
@@ -18,10 +18,10 @@ How many times faster than the checkpoint's own engine on the same card:
 
 | | H100 | RTX 4090 | A40 | RTX PRO 2000 |
 | --- | :---: | :---: | :---: | :---: |
-| Short text | **7.3×**<br><sub>22 → 3 ms</sub> | **4.7×**<br><sub>14 → 3 ms</sub> | **3.9×**<br><sub>35 → 9 ms</sub> | **9.0×**<br><sub>57 → 6.35 ms</sub> |
-| Text, 3,000 words | **2.2×**<br><sub>44 → 20 ms</sub> | **2.0×**<br><sub>92 → 45 ms</sub> | **1.6×**<br><sub>177 → 108 ms</sub> | **3.5×**<br><sub>402 → 113.64 ms</sub> |
-| Text, 12,000 words | **2.2×**<br><sub>178 → 80 ms</sub> | **2.2×**<br><sub>470 → 210 ms</sub> | **1.6×**<br><sub>722 → 450 ms</sub> | **3.4×**<br><sub>1,916 → 563.76 ms</sub> |
-| Picture, 1920×1080 | **2.4×**<br><sub>106 → 44 ms</sub> | **2.2×**<br><sub>134 → 62 ms</sub> | **1.6×**<br><sub>236 → 152 ms</sub> | **3.0×**<br><sub>334 → 111.9 ms</sub> |
+| Short text | **10.4×**<br><sub>21 → 2.0 ms</sub> | **6.2×**<br><sub>14 → 2.3 ms</sub> | **8.8×**<br><sub>35 → 4.0 ms</sub> | **9.0×**<br><sub>57 → 6.35 ms</sub> |
+| Text, 3,000 words | **2.6×**<br><sub>54 → 20.6 ms</sub> | **3.7×**<br><sub>92 → 25 ms</sub> | **2.9×**<br><sub>177 → 61.3 ms</sub> | **3.5×**<br><sub>402 → 113.64 ms</sub> |
+| Text, 12,000 words | **1.9×**<br><sub>234 → 123 ms</sub> | **3.5×**<br><sub>470 → 136 ms</sub> | **2.3×**<br><sub>722 → 316 ms</sub> | **3.4×**<br><sub>1,916 → 563.76 ms</sub> |
+| Picture, 1920×1080 | **5.0×**<br><sub>120 → 24.1 ms</sub> | **5.1×**<br><sub>134 → 26.2 ms</sub> | **3.6×**<br><sub>236 → 64.8 ms</sub> | **3.0×**<br><sub>334 → 111.9 ms</sub> |
 
 On the RTX PRO 2000 against the engine with FP8, as in the chart.
 
@@ -29,9 +29,9 @@ How many times faster than SGLang on the same RTX 4090, with the same weights:
 
 | | RTX 4090 |
 | --- | :---: |
-| Short text | **12×**<br><sub>36 → 3 ms</sub> |
-| Text, 750 words | **2.8×**<br><sub>36 → 13 ms</sub> |
-| 8 texts at once | **4.2×**<br><sub>85 → 20 ms</sub> |
+| Short text | **13.8×**<br><sub>36 → 2.6 ms</sub> |
+| Text, 750 words | **4.1×**<br><sub>36 → 8.9 ms</sub> |
+| 8 texts at once | **8.5×**<br><sub>85 → 10 ms</sub> |
 
 On the [Jetson Orin Nano 8 GB](docs/jetson.md), d1-2B runs **up to 3.8× faster** and uses **2.58 GB of memory**.
 

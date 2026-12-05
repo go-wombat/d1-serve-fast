@@ -1,17 +1,47 @@
 # Changelog
 
-## 0.1.10 — 2026-12-05
+## 0.9.0 — 2026-12-05
 
 **Up to 9× faster. Up to 11.5× less VRAM.**
 
-We rewrote the d1-2B and d1-Omni-2B server in Rust and CUDA. No Python. No PyTorch.
+- Full HD images now run **3× faster** on the RTX PRO 2000 (334 → 111.9 ms).
+- Run d1-2B with as little as **246 MiB of VRAM**. The engine keeps as much of the model on the GPU as it can and streams the rest from RAM.
+- Set a VRAM budget or pick `gpu`, `fast`, `balanced` or `minimal`. In minimal mode, 32K tokens take **2.03 s with 742 MiB of VRAM** on the RTX PRO 2000.
+- Configure context length, batching, prefix caching, warmup and media encoders at startup. Check the active settings at `/health`.
 
-- **9× faster on short text** (57 → 6.35 ms) and **3× faster on Full HD images** (334 → 111.9 ms) on the RTX PRO 2000.
-- **As little as 246 MiB of VRAM.** The engine can stream weights from RAM automatically. In minimal mode, a 32K-token request takes 2.03 seconds and 742 MiB of VRAM.
-- **128K context** with faster long-document attention and prefix reuse across requests.
-- **Video input** from MP4 files or frame sequences. Omni also handles soundtracks, spoken questions, MP3, FLAC and Ogg.
-- **Automatic GPU tuning** from Jetson Orin Nano to Blackwell, with INT8, FP8 and BF16 kernels and optional NVFP4 on Blackwell.
-- **Request arrays** with answers in the original order, adaptive batching and per-request `set_size`.
+## 0.8.0 — 2026-12-05
+
+- Send an array of requests and get the answers back in order. Set `set_size` per request.
+- Switched the HTTP server to Hyper and fixed dropped requests under concurrent load.
+- Faster tokenization and prefix reuse speed up repeated questions about the same document.
+
+## 0.7.0 — 2026-12-04
+
+- Short text runs **9× faster** on the RTX PRO 2000 (57 → 6.35 ms).
+- Faster image resizing, tiled attention and INT8 vision projections cut image latency.
+- Faster attention cuts the time for a 128K document from 119.5 to 21.4 seconds.
+
+## 0.6.0 — 2026-12-04
+
+- The Rust engine runs on the **Jetson Orin Nano 8 GB** with JetPack 6. The SM87 build uses 2.58 GB of memory.
+
+## 0.5.0 — 2026-12-04
+
+- **128K context** and video input. Send an MP4 or a sequence of frames and its frame rate.
+- Native d1-Omni-2B support for spoken questions, video soundtracks and WAV, MP3, FLAC and Ogg audio.
+
+## 0.4.0 — 2026-12-04
+
+- Rust is now the default Docker engine. It selects FP8, INT8 or BF16 kernels for the GPU, with optional NVFP4 for the MLP on Blackwell.
+
+## 0.3.0 — 2026-12-04
+
+- Image inference runs entirely in Rust and CUDA, including single and multiple bounding boxes.
+
+## 0.2.0 — 2026-12-04
+
+- Rewrote d1-2B text inference in **Rust and CUDA**. No Python or PyTorch required.
+- The native HTTP server batches requests and extracts text, dates, amounts and JSON paths.
 
 ## 0.1.9 — 2026-12-03
 

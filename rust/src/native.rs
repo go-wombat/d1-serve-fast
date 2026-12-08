@@ -77,7 +77,22 @@ extern "C" {
     fn text_embed(m: i32, ids: P, table: P, h: P, s: P);
     fn text_residual(m: i32, h: P, x: P, gain: P, s: P);
     fn text_conv(m: i32, x: P, w: P, ids: P, start: i32, out: P, s: P);
-    fn text_attention(m: i32, x: P, qg: P, kg: P, ids: P, sliding: i32, start: i32, out: P, s: P);
+    fn attention_open(stream: P) -> P;
+    fn attention_close(attention: P);
+    fn text_attention(
+        m: i32,
+        x: P,
+        qg: P,
+        kg: P,
+        ids: P,
+        sliding: i32,
+        start: i32,
+        out: P,
+        s: P,
+        attention: P,
+        n: i32,
+        shared: i32,
+    );
     fn text_swiglu(m: i32, x: P, q: P, scales: P, s: P);
     fn text_readout(n: i32, h: P, g: P, table: P, ids: P, out: P, s: P);
 }
@@ -259,6 +274,7 @@ struct GraphKey {
 
 // Every captured graph refers to these same allocations. Requests run serially.
 pub struct Engine {
+    attention: P,
     stream: P,
     graphs: HashMap<GraphKey, P>,
     path: PathBuf,
@@ -297,6 +313,7 @@ impl Drop for Engine {
             }
             drop(self.vision.take());
             drop(self.audio.take());
+            attention_close(self.attention);
             if !self.blas.is_null() {
                 blas_close(self.blas);
             }
@@ -407,7 +424,17 @@ impl Engine {
         if precision == Precision::Bf16 {
             unsafe { check(blas_open(&mut blas, stream)) };
         }
+        let attention = if std::env::var("D1_FP8_ATTENTION").as_deref() == Ok("1") {
+            assert_eq!(sm, 120, "D1_FP8_ATTENTION requires SM120");
+            let handle = unsafe { attention_open(stream) };
+            assert!(!handle.is_null(), "Build with D1_FROST_DIR for D1_FP8_ATTENTION");
+            eprintln!("d1 cuDNN FROST FP8 attention enabled for long single requests");
+            handle
+        } else {
+            null_mut()
+        };
         let mut engine = Self {
+            attention,
             sm,
             precision,
             blas,
@@ -529,7 +556,7 @@ impl Engine {
         }
     }
 
-    unsafe fn forward(&self, key: GraphKey) {
+    unsafe fn forward(&self, key: GraphKey, dense: (i32, i32)) {
         let rows = key.rows;
         let start = key.suffix_start;
         let s = self.stream;
@@ -613,6 +640,9 @@ impl Engine {
                         output_start,
                         mixed,
                         s,
+                        self.attention,
+                        dense.0,
+                        dense.1,
                     ),
                 }
                 end = first;
@@ -659,7 +689,7 @@ impl Engine {
         let (mut graph, mut exec) = (null_mut(), null_mut());
         unsafe {
             check(cudaStreamBeginCapture(self.stream, 0));
-            self.forward(key);
+            self.forward(key, (0, 0));
             check(cudaStreamEndCapture(self.stream, &mut graph));
             check(cudaGraphInstantiate(&mut exec, graph, 0));
             check(cudaGraphDestroy(graph));
@@ -781,6 +811,14 @@ impl Engine {
     pub fn logits(&mut self, seqs: &[&Sequence]) -> Vec<f32> {
         let (rows, read_count, input) = input::pack(seqs);
         self.reserve(rows);
+        // Only a single sequence has one dense state prefix. Keep packed masks intact.
+        let dense = match seqs {
+            [seq] if !self.attention.is_null() && seq.tokens.len() >= 16384 => (
+                seq.tokens.len() as i32,
+                seq.tokens.iter().take_while(|row| row[1] == 0).count() as i32,
+            ),
+            _ => (0, 0),
+        };
         let key = GraphKey {
             rows: rows as i32,
             has_media: seqs
@@ -789,7 +827,8 @@ impl Engine {
             suffix_start: self.suffix_start(rows, seqs),
             prefix: self.text_prefix(seqs),
         };
-        let graph = SETTINGS.graphs.then(|| self.graph(key));
+        // The FROST launch depends on exact document and question boundaries.
+        let graph = (SETTINGS.graphs && dense.1 == 0).then(|| self.graph(key));
         let mut logits = vec![0f32; read_count];
         // Both host buffers live until the stream finishes the copies.
         unsafe {
@@ -808,7 +847,7 @@ impl Engine {
             if let Some(graph) = graph {
                 check(cudaGraphLaunch(graph, self.stream));
             } else {
-                self.forward(key);
+                self.forward(key, dense);
             }
             check(cudaMemcpyAsync(
                 logits.as_mut_ptr().cast(),

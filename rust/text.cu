@@ -339,6 +339,13 @@ __global__ void gate_bf16(const B *x, B *out) {
     out[i] = B((gate / (1.f + expf(-gate))) * float(x[j + 7680]));
 }
 
+#ifdef D1_FROST
+#include "attention.cuh"
+#else
+extern "C" void *attention_open(cudaStream_t) { return nullptr; }
+extern "C" void attention_close(void *) {}
+#endif
+
 extern "C" {
 int text_device(int *sm) {
     int device;
@@ -365,8 +372,16 @@ void text_conv(int m, const B *x, const B *w, const int *ids, int start, B *out,
     convolution<<<m, 256, 0, s>>>(x, w, ids, start, out);
 }
 void text_attention(int m, B *x, const B *qg, const B *kg, const int *ids, int sliding, int start, B *out,
-                    cudaStream_t s) {
+                    cudaStream_t s, void *attention, int n, int shared) {
     rotate<<<dim3(m, 5), 128, 0, s>>>(x, qg, kg, ids, sliding);
+#ifdef D1_FROST
+    if (shared && !sliding && !start) {
+        attention_dense(attention, n, shared, x, out, s);
+        start = shared;
+        if (start == m) return;
+        out += start * 2048;
+    }
+#endif
     text_flash<<<dim3((m - start + 63) / 64, 16), 128, 0, s>>>(x, ids, sliding, out, m, start);
 }
 void text_readout(int n, const B *h, const B *g, const B *table, const int *ids, float *out,

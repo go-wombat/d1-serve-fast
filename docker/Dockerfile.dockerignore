@@ -5,5 +5,7 @@ rust/*
 !rust/Cargo.lock
 !rust/build.rs
 !rust/*.cu
+!rust/attention.cuh
+!rust/build-frost.py
 !rust/src/
 !rust/package-runtime.sh

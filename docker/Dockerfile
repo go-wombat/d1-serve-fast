@@ -16,6 +16,18 @@ RUN echo 'f0bf043299db9e3caacb435a712fc541fbb07df613c4b893e8b77e67baf3adbe  /tmp
         --enable-decoder=h264,hevc,mpeg4,av1,mp3float,flac,vorbis,opus,aac --enable-encoder=rawvideo,pcm_f32le \
         --enable-parser=h264,hevc,mpeg4video,mpegaudio,flac,opus,av1 --enable-filter=select,scale,aresample,format,aformat \
     && make -j8 ffmpeg ffprobe && cp ffmpeg ffprobe /usr/local/bin/
+ADD https://codeload.github.com/NVIDIA/cudnn-frontend/tar.gz/refs/tags/v1.33.0 /tmp/frontend.tar.gz
+COPY rust/build-frost.py /tmp/
+ENV D1_FROST_DIR=/opt/frost
+RUN echo '135a2c56c91dc6b1eca6a75369a0c8c8a3747da95c099be31b4f2a9788f91ce6  /tmp/frontend.tar.gz' | sha256sum -c - \
+    && tar -xzf /tmp/frontend.tar.gz -C /tmp cudnn-frontend-1.33.0/aot/sm120/src/runtime_shim.cpp \
+    && apt-get update && apt-get install -y --no-install-recommends python3-venv cuda-driver-dev-13-0 \
+    && python3 -m venv /tmp/export \
+    && /tmp/export/bin/pip install --no-cache-dir nvidia-cudnn-frontend==1.33.0 'nvidia-cutlass-dsl[cu13]==4.8.0' \
+    && mkdir -p "$D1_FROST_DIR" \
+    && ln -s "$LD_LIBRARY_PATH/stubs/libcuda.so" /tmp/libcuda.so.1 \
+    && LD_LIBRARY_PATH="/tmp:$LD_LIBRARY_PATH" /tmp/export/bin/python /tmp/build-frost.py "$D1_FROST_DIR" \
+    && g++ -std=c++17 -O2 -fPIC -I/usr/local/cuda-13.0/include -c /tmp/cudnn-frontend-1.33.0/aot/sm120/src/runtime_shim.cpp -o "$D1_FROST_DIR/shim.o"
 WORKDIR /src
 COPY rust/ ./
 RUN RUSTFLAGS="-L native=$LD_LIBRARY_PATH" cargo build --release --locked --bin d1-text \

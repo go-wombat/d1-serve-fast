@@ -24,6 +24,7 @@ services:
       D1_VISION_INT8:
       D1_PRECISION: "${D1_PRECISION:-auto}"
       D1_NVFP4_MLP: "${D1_NVFP4_MLP:-0}"
+      D1_FP8_ATTENTION: "${D1_FP8_ATTENTION:-0}"
     volumes:
       - ../models/${D1_MODEL:-d1-2B}:/models/checkpoint:ro
     deploy:

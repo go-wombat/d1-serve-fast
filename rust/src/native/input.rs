@@ -7,6 +7,7 @@ pub(super) const VOCAB: u32 = 128_000;
 /// a hidden row and either a vocabulary ID or a complemented local state row.
 #[derive(Default)]
 pub struct Sequence {
+    pub binary_only: bool,
     pub audio: Vec<(usize, std::sync::Arc<Clip>)>,
     pub pictures: Vec<(usize, std::sync::Arc<Picture>)>,
     pub tokens: Vec<[u32; 2]>,

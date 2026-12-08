@@ -272,8 +272,33 @@ void vision_normalize(int n, const B *x, const B *g, const B *b, B *out, cudaStr
 void vision_spatial(int h, int w, const B *x, const B *g, B *out, cudaStream_t s) {
     vision_conv<<<h * w, 256, 0, s>>>(x, g, out, h, w);
 }
-void vision_attention(int n, int w, B *x, const B *qg, const B *kg, B *out, cudaStream_t s) {
+void *vision_frost_open() {
+#ifdef D1_FROST
+    int sm = 0;
+    if (text_device(&sm) == cudaSuccess && sm == 120) {
+        auto *module = new vision_frost_Kernel_Module_t{};
+        vision_frost_Kernel_Module_Load(module);
+        return module;
+    }
+#endif
+    return nullptr;
+}
+void vision_frost_close(void *handle) {
+#ifdef D1_FROST
+    if (!handle) return;
+    auto *module = static_cast<vision_frost_Kernel_Module_t *>(handle);
+    vision_frost_Kernel_Module_Unload(module);
+    delete module;
+#endif
+}
+void vision_attention(int n, int w, B *x, const B *qg, const B *kg, B *out, cudaStream_t s, void *frost) {
     vision_rotate<<<dim3(n, 3), 256, 0, s>>>(x, qg, kg, w);
+#ifdef D1_FROST
+    if (frost && n >= 2048) {
+        attention_dense<true>(frost, n, n, x, out, s);
+        return;
+    }
+#endif
     vision_flash<<<dim3((n + 63) / 64, 16), 128, 0, s>>>(x, out, n);
 }
 void vision_silu(int n, const B *both, B *out, cudaStream_t s) {

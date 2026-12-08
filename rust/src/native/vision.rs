@@ -6,7 +6,9 @@ extern "C" {
     fn vision_input(n: i32, w: i32, rgb: P, second: i32, out: P, s: P);
     fn vision_normalize(n: i32, x: P, g: P, b: P, out: P, s: P);
     fn vision_spatial(h: i32, w: i32, x: P, g: P, out: P, s: P);
-    fn vision_attention(n: i32, w: i32, x: P, qg: P, kg: P, out: P, s: P);
+    fn vision_frost_open() -> P;
+    fn vision_frost_close(handle: P);
+    fn vision_attention(n: i32, w: i32, x: P, qg: P, kg: P, out: P, s: P, frost: P);
     fn vision_silu(n: i32, both: P, out: P, s: P);
     fn vision_project(n: i32, x: P, bias: P, width: i32, gelu: bool, s: P);
     fn vision_normalize_int8(n: i32, x: P, g: P, q: P, scales: P, s: P);
@@ -146,6 +148,7 @@ impl Workspace {
     }
 }
 pub(super) struct Vision {
+    frost: P,
     handle: P,
     stream: P,
     work: Workspace,
@@ -161,6 +164,7 @@ pub(super) struct Vision {
 }
 impl Drop for Vision {
     fn drop(&mut self) {
+        unsafe { vision_frost_close(self.frost) };
         if !self.handle.is_null() {
             unsafe { blas_close(self.handle) }
         }
@@ -238,6 +242,7 @@ impl Vision {
             f.discard_pages();
         }
         Self {
+            frost: if groups == "1" { unsafe { vision_frost_open() } } else { null_mut() },
             handle,
             stream,
             work: Workspace::new(n, groups != "0"),
@@ -253,7 +258,9 @@ impl Vision {
         }
     }
     // Destination is the contiguous run of image or video placeholders.
-    pub(super) unsafe fn encode(&mut self, p: &Picture, dst: P) {
+    pub(super) unsafe fn encode(&mut self, p: &Picture, dst: P, binary_only: bool) {
+        // FP8 preserved binary decisions but shifted box coordinates.
+        let frost = if binary_only { self.frost } else { null_mut() };
         let n = p.h * p.w;
         if self.work.capacity < n as usize {
             self.work = Workspace::new(n as usize, self.work.int8.is_some())
@@ -338,7 +345,7 @@ impl Vision {
                 }
                 Operator::Attention { qkv, qg, kg } => {
                     project(qkv, x, a, false);
-                    vision_attention(n, p.w, a, qg.0, kg.0, x, s);
+                    vision_attention(n, p.w, a, qg.0, kg.0, x, s, frost);
                 }
             }
             if layer.out.int8 {

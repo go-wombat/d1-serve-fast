@@ -376,7 +376,7 @@ void text_attention(int m, B *x, const B *qg, const B *kg, const int *ids, int s
     rotate<<<dim3(m, 5), 128, 0, s>>>(x, qg, kg, ids, sliding);
 #ifdef D1_FROST
     if (shared && !sliding && !start) {
-        attention_dense(attention, n, shared, x, out, s);
+        attention_dense<false>(attention, n, shared, x, out, s);
         start = shared;
         if (start == m) return;
         out += start * 2048;

@@ -1,4 +1,4 @@
-"""Cross-compile NVIDIA's SM120 FP8 attention kernel once for the Rust binary."""
+"""Cross-compile NVIDIA's SM120 FP8 attention kernels for the Rust binary."""
 import ctypes
 import sys
 from pathlib import Path
@@ -18,7 +18,7 @@ def export(host, *args, **kwargs):
     args = list(args)
     args[8] = (cutlass.Int32(0),) * 6
     compiled = cute.compile(host, *args, options="--gpu-arch sm_120a")
-    compiled.export_to_c(sys.argv[1], "frost", function_prefix="frost")
+    compiled.export_to_c(sys.argv[1], name, function_prefix=name)
 
 
 for lib in find_runtime_libraries(enable_tvm_ffi=False):
@@ -29,7 +29,9 @@ params = config_sm120.TemplateParams(
     bottom_right=False, q_tile=128, kv_tile=128,
 )
 path = Path(config_sm120.__file__).parent / "kernels/sm120/fp8_general/kernel.py"
-module = load_template(str(path), params, tag="d1")
 # Use the template's own argument builder and export instead of caching a Python callable.
 prepared_host.compile_cached = export
-module.compile.__wrapped__((12, 0), qh=16, kh=4, has_lse=False, has_amax=False)
+for name, dim in [("frost", 128), ("vision_frost", 64)]:
+    module = load_template(str(path), params, tag=name)
+    module.compile.__wrapped__((12, 0), qh=16, kh=512 // dim, d_qk=dim, d_v=dim,
+                               has_lse=False, has_amax=False)

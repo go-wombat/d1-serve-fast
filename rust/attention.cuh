@@ -1,15 +1,17 @@
 #include <cuda_fp8.h>
 
 #include "frost.h"
+#include "vision_frost.h"
 
 // Per-tensor E4M3 scales. Each block reduces one row before updating the maximum.
+template<int Width, int Stride>
 __global__ void attention_max(const B *x, int shared, float *scales) {
     int r = blockIdx.x, t = blockIdx.y;
     if (!t && r >= shared)
         return;
-    x += r * 3088 + (t ? 2048 + (t - 1) * 512 : 0);
+    x += r * Stride + (t ? Width + (t - 1) * 512 : 0);
     float v = 0;
-    for (int i = threadIdx.x; i < (t ? 512 : 2048); i += 128)
+    for (int i = threadIdx.x; i < (t ? 512 : Width); i += 128)
         v = fmaxf(v, fabsf(float(x[i])));
     for (int d = 16; d; d >>= 1)
         v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, d));
@@ -23,13 +25,14 @@ __global__ void attention_scales(float *s) {
     s[3] = 1.f;
 }
 
+template<int Width, int Stride>
 __global__ void attention_pack(const B *x, int n, int shared, unsigned char *buf, const float *scales) {
     int r = blockIdx.x, t = blockIdx.y;
     if (!t && r >= shared)
         return;
-    x += r * 3088 + (t ? 2048 + (t - 1) * 512 : 0);
-    buf += t ? shared * 2048 + ((t - 1) * n + r) * 512 : r * 2048;
-    for (int i = threadIdx.x; i < (t ? 512 : 2048); i += 128)
+    x += r * Stride + (t ? Width + (t - 1) * 512 : 0);
+    buf += t ? shared * Width + ((t - 1) * n + r) * 512 : r * Width;
+    for (int i = threadIdx.x; i < (t ? 512 : Width); i += 128)
         buf[i] = __nv_cvt_float_to_fp8(float(x[i]) / scales[t], __NV_SATFINITE, __NV_E4M3);
 }
 
@@ -52,24 +55,32 @@ extern "C" void attention_close(void *handle) {
     delete module;
 }
 
+// Both towers have 16 query heads and 512 key/value channels.
+// Text also stores gate values after QKV and has a separately masked question suffix.
+template<bool Vision>
 static void attention_dense(void *handle, int n, int shared, const B *x, B *out, cudaStream_t s) {
+    constexpr int dim = Vision ? 64 : 128, width = 16 * dim, stride = Vision ? 2048 : 3088;
     unsigned char *q;
-    size_t bytes = size_t(shared) * 2048 + size_t(n) * 1024;
+    size_t bytes = size_t(shared) * width + size_t(n) * 1024;
     if (cudaMallocAsync(&q, bytes + 16, s) != cudaSuccess) abort();
-    auto *k = q + shared * 2048, *v = k + n * 512;
+    auto *k = q + shared * width, *v = k + n * 512;
     auto *scales = reinterpret_cast<float *>(q + bytes);
     cudaMemsetAsync(scales, 0, 3 * sizeof(float), s);
-    attention_max<<<dim3(n, 3), 128, 0, s>>>(x, shared, scales);
+    attention_max<width, stride><<<dim3(n, 3), 128, 0, s>>>(x, shared, scales);
     attention_scales<<<1, 1, 0, s>>>(scales);
-    attention_pack<<<dim3(n, 3), 128, 0, s>>>(x, n, shared, q, scales);
+    attention_pack<width, stride><<<dim3(n, 3), 128, 0, s>>>(x, n, shared, q, scales);
 
-    int32_t shape[] = {1, 16, 4, shared, n, 128};
-    int64_t qs[] = {shared * 2048, 2048, 128}, ks[] = {n * 512, 512, 128}, unused[3] = {};
-    // Dense inference omits sinks, ragged metadata, LSE and amax. Scale is log2(e)/sqrt(128).
-    int rc = cute_dsl_frost_wrapper(static_cast<frost_Kernel_Module_t *>(handle), q, k, v, out,
-        nullptr, nullptr, nullptr, shape, qs, ks, ks, qs, unused, 0, 0.12751743082459868f, 0, 0,
-        scales, scales + 1, scales + 2, scales + 3, nullptr, s);
+    int32_t shape[] = {1, 16, 512 / dim, shared, n, dim};
+    int64_t qs[] = {shared * width, width, dim}, ks[] = {n * 512, 512, dim}, unused[3] = {};
+    using Module = std::conditional_t<Vision, vision_frost_Kernel_Module_t, frost_Kernel_Module_t>;
+    auto launch = [] {
+        if constexpr (Vision) return cute_dsl_vision_frost_wrapper;
+        else return cute_dsl_frost_wrapper;
+    }();
+    constexpr float scale = Vision ? 0.18033688011112042f : 0.12751743082459868f;
+    int rc = launch(static_cast<Module *>(handle), q, k, v, out, nullptr, nullptr, nullptr,
+        shape, qs, ks, ks, qs, unused, 0, scale, 0, 0, scales, scales + 1, scales + 2, scales + 3, nullptr, s);
     if (rc) abort();
-    attention_gate<<<dim3(shared, 16), 128, 0, s>>>(x, out);
+    if constexpr (!Vision) attention_gate<<<dim3(shared, 16), 128, 0, s>>>(x, out);
     cudaFreeAsync(q, s);
 }

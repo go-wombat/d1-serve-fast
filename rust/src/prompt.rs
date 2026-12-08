@@ -492,6 +492,7 @@ impl Prompt {
         if !header.is_empty() {
             prefix += &format!("{}\n\n\n{header}", self.plain(&state))
         }
+        let binary_only = qs.values().all(|q| q["type"] == "noul");
         let mut sequences = vec![];
         let mut questions = vec![];
         for (i, (name, q)) in qs.iter().enumerate() {
@@ -503,7 +504,7 @@ impl Prompt {
             let (question, mut suffix) = self.question(q, spoken.as_deref())?;
             let first = i % set_size == 0;
             if first {
-                sequences.push(Sequence::default())
+                sequences.push(Sequence { binary_only, ..Sequence::default() })
             }
             let seq = sequences.last_mut().unwrap();
             let mut markers = vec![];

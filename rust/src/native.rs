@@ -765,7 +765,8 @@ impl Engine {
                 let tower = self.vision.get_or_insert_with(|| {
                     vision::Vision::load(&self.path, self.stream, picture.tokens() * 4, &int8)
                 });
-                unsafe { tower.encode(picture, self.h.0.byte_add((base + row) * HIDDEN_BYTES)) };
+                let dst = unsafe { self.h.0.byte_add((base + row) * HIDDEN_BYTES) };
+                unsafe { tower.encode(picture, dst, seq.binary_only) };
             }
             for (row, clip) in &seq.audio {
                 let encoder = self.audio.get_or_insert_with(|| {

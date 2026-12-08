@@ -28,12 +28,14 @@ fn main() {
     println!("cargo:rerun-if-changed=attention.cuh");
     let frost = env::var_os("D1_FROST_DIR").filter(|_| !orin).map(PathBuf::from);
     if let Some(dir) = &frost {
-        for file in ["frost.o", "shim.o"] {
+        for file in ["frost.o", "vision_frost.o", "shim.o"] {
             let path = dir.join(file);
             println!("cargo:rerun-if-changed={}", path.display());
             println!("cargo:rustc-link-arg={}", path.display());
         }
-        println!("cargo:rerun-if-changed={}", dir.join("frost.h").display());
+        for header in ["frost.h", "vision_frost.h"] {
+            println!("cargo:rerun-if-changed={}", dir.join(header).display());
+        }
     }
     for source in sources {
         let obj = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{source}.o"));

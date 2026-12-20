@@ -667,26 +667,40 @@ impl Engine {
         self.graphs.insert(key, exec);
         exec
     }
-    pub fn can_trim(&self) -> bool {
+    pub fn mlp_cache_bytes(&self) -> usize {
+        self.pager.as_ref().map_or(0, Pager::cache_bytes)
+    }
+
+    fn large_workspace(&self) -> bool {
         self.capacity >= 8192 && (self.compact || self.idle_secs > 0)
     }
 
+    pub fn can_trim(&self) -> bool {
+        self.large_workspace() || self.mlp_cache_bytes() != 0
+    }
+
     pub fn trim_workspace(&mut self) {
-        if self.can_trim() {
+        if self.mlp_cache_bytes() != 0 {
+            self.clear_graphs();
+            self.pager.as_mut().unwrap().bind_cache(&mut self.layers, false);
+        }
+        if self.large_workspace() {
             self.reserve(512);
         }
     }
 
+    // Captured graphs retain both weight and workspace addresses.
+    fn clear_graphs(&mut self) {
+        for (_, g) in self.graphs.drain() {
+            unsafe { check(cudaGraphExecDestroy(g)); }
+        }
+    }
+
     fn reserve(&mut self, m: usize) {
-        if m <= self.capacity && !(self.can_trim() && m <= 512) {
+        if m <= self.capacity && !(self.large_workspace() && m <= 512) {
             return;
         }
-        // Captured graphs retain device addresses. Retire them before resizing.
-        for (_, g) in self.graphs.drain() {
-            unsafe {
-                check(cudaGraphExecDestroy(g));
-            }
-        }
+        self.clear_graphs();
         if self.capacity < SETTINGS.prefix_tokens || m < self.capacity {
             self.saved = Device::view(null_mut());
             self.prefix.clear();
@@ -789,7 +803,19 @@ impl Engine {
             suffix_start: self.suffix_start(rows, seqs),
             prefix: self.text_prefix(seqs),
         };
-        let graph = SETTINGS.graphs.then(|| self.graph(key));
+        // Fill on the ordinary first forward pass. Only capture replays once
+        // all cached projections are valid, so the graph contains no MLP copies.
+        let filling = SETTINGS.mlp_cache && self.ram_layers > 1 && self.mlp_cache_bytes() == 0;
+        if let Some(pager) = &mut self.pager {
+            if filling {
+                pager.bind_cache(&mut self.layers, true);
+            }
+            // Larger GEMMs overlap better with DMA. Filling the cache is more
+            // transfer-bound than replay, which only reads the mixer weights.
+            let copy_limit = if filling { 512 } else { 128 };
+            pager.sm_copy = SETTINGS.mlp_cache && self.sm == 120 && rows <= copy_limit;
+        }
+        let graph = (SETTINGS.graphs && !filling).then(|| self.graph(key));
         let mut logits = vec![0f32; read_count];
         // Both host buffers live until the stream finishes the copies.
         unsafe {
@@ -818,6 +844,9 @@ impl Engine {
                 self.stream,
             ));
             check(cudaStreamSynchronize(self.stream));
+        }
+        if filling {
+            self.pager.as_mut().unwrap().warm = true;
         }
         logits
     }

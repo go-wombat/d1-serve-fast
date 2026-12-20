@@ -219,6 +219,7 @@ D1_MEMORY=balanced D1_MAX_TOKENS=32768 docker compose -f docker/compose.yaml up 
 | `D1_RAM_LAYERS` | By mode | Stream projection weights for 0–24 layers. Any positive value also moves the vocabulary to RAM. |
 | `D1_VRAM_MIB` | `0` | Limit GPU buffers to this many MiB. `0` leaves them uncapped. |
 | `D1_IDLE_SECS` | `0` on GPU, `10` with offload | Free temporary buffers after this many idle seconds. Weights stay loaded. `0` disables the timer. |
+| `D1_MLP_CACHE` | `0` | Set to `1` to cache offloaded MLP weights in VRAM until the `D1_IDLE_SECS` timer expires. In Compose, add `D1_MLP_CACHE: "1"` under `services.d1.environment`. |
 | `D1_MLP_CHUNK_SIZE` | `8192` on GPU, `2048` with offload | Tokens per MLP chunk. Smaller chunks use less VRAM. Use multiples of 128 up to 128000. |
 
 ### Inference

@@ -2,6 +2,7 @@
 use super::*;
 
 extern "C" {
+    fn d1_fetch_weights(dst: P, src: P, bytes: usize, stream: P) -> i32;
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
     fn cudaFreeHost(p: P) -> i32;
     fn cudaMallocHost(p: *mut P, n: usize) -> i32;
@@ -79,7 +80,8 @@ pub(super) fn placement(f: &Checkpoint, precision: Precision, nvfp4: bool) -> (b
         }
         fixed += bytes;
     }
-    let staging: usize = slots(precision, nvfp4).iter().sum();
+    let slot_sizes = slots(precision, nvfp4);
+    let staging: usize = slot_sizes.iter().sum();
     let mut minimum = usize::MAX;
     for compact in [false, true] {
         let tile = mlp_chunk(compact);
@@ -94,7 +96,8 @@ pub(super) fn placement(f: &Checkpoint, precision: Precision, nvfp4: bool) -> (b
             let runtime = buffers + scratch + SETTINGS.prefix_tokens * HIDDEN_BYTES;
             // Loading briefly holds a full layer before copying it into pinned RAM.
             let peak = if count == 0 { runtime } else { staging + runtime.max(staging) };
-            let needed = fixed + vocab + resident + peak;
+            let cache = if SETTINGS.mlp_cache && count > 1 { (count - 1) * slot_sizes[1] } else { 0 };
+            let needed = fixed + vocab + resident + peak + cache;
             minimum = minimum.min(needed);
             if needed <= budget {
                 return (compact, count);
@@ -143,9 +146,13 @@ struct Transfer {
     dst: P,
     bytes: usize,
     layer: usize,
+    split: usize,
 }
 pub(super) struct Pager {
     slots: [Device; 2],
+    cache: Option<Device>,
+    pub(super) warm: bool,
+    pub(super) sm_copy: bool,
     ready: [P; 2],
     jobs: Vec<Transfer>,
     stream: P,
@@ -175,6 +182,9 @@ impl Pager {
         }
         Some(Self {
             slots: slots(precision, nvfp4).map(Device::new),
+            cache: None,
+            warm: false,
+            sm_copy: false,
             ready: std::array::from_fn(|_| {
                 let mut e = null_mut();
                 unsafe { check(cudaEventCreateWithFlags(&mut e, 2)) };
@@ -196,6 +206,7 @@ impl Pager {
             .enumerate()
         {
             let dst = self.slots[part].0;
+            let split = matrices[0].data.bytes();
             let bytes = matrices[0].data.bytes() + matrices[1].data.bytes();
             assert!(bytes <= self.slots[part].bytes());
             let host = Pinned::new(bytes);
@@ -211,16 +222,46 @@ impl Pager {
                 dst,
                 bytes,
                 layer: 2 * i + part,
+                split,
             });
         }
     }
+    pub(super) fn cache_bytes(&self) -> usize {
+        self.cache.as_ref().map_or(0, Device::bytes)
+    }
+
+    // The first offloaded MLP already owns a staging slot. Give the others
+    // disjoint destinations for the duration of a burst. Mixer weights still stream.
+    pub(super) fn bind_cache(&mut self, blocks: &mut [Block], enabled: bool) {
+        let bytes = self.jobs.iter().skip(3).step_by(2).map(|job| job.bytes).sum();
+        let cache = enabled.then(|| Device::new(bytes));
+        let mut offset = 0;
+        for job in self.jobs.iter_mut().skip(3).step_by(2) {
+            let b = &mut blocks[job.layer / 2];
+            job.dst = match &cache {
+                Some(buf) => unsafe { buf.0.byte_add(offset) },
+                None => self.slots[1].0,
+            };
+            b.up.data = Device::view(job.dst);
+            b.down.data = Device::view(unsafe { job.dst.byte_add(job.split) });
+            offset += job.bytes;
+        }
+        self.cache = cache;
+        self.warm = false;
+    }
+
     // Copy the next mixer while the MLP runs, then the next MLP during the mixer.
     // Each half has its own completion event. The graph owns the dependencies.
     unsafe fn send(&self, j: usize, s: P) {
+        if self.warm && j % 2 == 1 { return; }
         let x = &self.jobs[j];
         check(cudaEventRecord(self.event, s));
         check(cudaStreamWaitEvent(self.stream, self.event, 0));
-        check(cudaMemcpyAsync(x.dst, x.host.0, x.bytes, 1, self.stream));
+        if self.sm_copy {
+            check(d1_fetch_weights(x.dst, x.host.0, x.bytes, self.stream));
+        } else {
+            check(cudaMemcpyAsync(x.dst, x.host.0, x.bytes, 1, self.stream));
+        }
         check(cudaEventRecord(self.ready[j % 2], self.stream));
     }
     pub(super) unsafe fn first(&self, s: P) {
@@ -228,6 +269,7 @@ impl Pager {
         self.send(1, s)
     }
     pub(super) unsafe fn begin(&self, part: usize, s: P) {
+        if self.warm && part % 2 == 1 { return; }
         if self.jobs.iter().any(|x| x.layer == part) {
             check(cudaStreamWaitEvent(s, self.ready[part % 2], 0));
         }

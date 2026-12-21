@@ -240,6 +240,8 @@ async fn batches(
                                 _ => "custom",
                             },
                             "ram_layers": engine.ram_layers,
+                            "mlp_cache": SETTINGS.mlp_cache,
+                            "mlp_cache_bytes": engine.mlp_cache_bytes(),
                             "prefix_cache": SETTINGS.prefix_tokens > 0,
                             "prefix_cache_tokens": SETTINGS.prefix_tokens,
                             "mlp_chunk_size": engine.tile,

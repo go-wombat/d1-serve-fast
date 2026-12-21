@@ -468,3 +468,16 @@ extern "C" void text_int8(int m, const B *x, const B *gain, bool gate, signed ch
     else int8_rows<false><<<m, 256, 0, s>>>(x, gain, q, scales);
 }
 // project_int8, the INT8 projection itself, is in int8.cu.
+
+// Coalesced reads of pinned projection weights. On SM120 short batches leave
+// enough SM capacity to fetch the next block faster than the copy engine.
+static __global__ void fetch_weights(const uint4* __restrict__ host, uint4* __restrict__ gpu, int count) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x)
+        gpu[i] = host[i];
+}
+
+extern "C" int d1_fetch_weights(void* dst, const void* src, size_t bytes, cudaStream_t stream) {
+    if (bytes % sizeof(uint4)) return cudaErrorInvalidValue;
+    fetch_weights<<<32, 256, 0, stream>>>(static_cast<const uint4*>(src), static_cast<uint4*>(dst), bytes / sizeof(uint4));
+    return cudaGetLastError();
+}

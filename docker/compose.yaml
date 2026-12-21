@@ -12,6 +12,7 @@ services:
       D1_PREFIX_CACHE_TOKENS: "${D1_PREFIX_CACHE_TOKENS:-8192}"
       D1_WARMUP: "${D1_WARMUP:-0}"
       D1_MLP_CHUNK_SIZE: "${D1_MLP_CHUNK_SIZE:-}"
+      D1_MLP_CACHE: "${D1_MLP_CACHE:-0}"
       D1_VISION: "${D1_VISION:-lazy}"
       D1_AUDIO: "${D1_AUDIO:-lazy}"
       D1_RAM_LAYERS: "${D1_RAM_LAYERS:-}"

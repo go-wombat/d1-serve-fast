@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <math.h>
 // Input layout: readout count, (token, sequence start, end, question) per row,
 // then (answer row, vocabulary id) per logit. Question zero is shared state.
@@ -355,6 +356,25 @@ int text_device(int *sm) {
     rc = cudaGetDeviceProperties(&prop, device);
     if (rc == cudaSuccess) *sm = prop.major * 10 + prop.minor;
     return rc;
+}
+// Keep short-lived activations in L2 while the larger FP8 weights stream through.
+int text_cache_workspace(cudaStream_t stream, int device, void *base, size_t bytes) {
+    int limit;
+    auto rc = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxPersistingL2CacheSize, device);
+    if (rc != cudaSuccess || !limit) return rc;
+    cudaStreamAttrValue attr{};
+    if (bytes) {
+        attr.accessPolicyWindow.base_ptr = base;
+        attr.accessPolicyWindow.num_bytes = bytes;
+        attr.accessPolicyWindow.hitRatio = 1.f;
+        attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    } else {
+        rc = cudaCtxResetPersistingL2Cache();
+        if (rc != cudaSuccess) return rc;
+    }
+    rc = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, std::min(bytes, size_t(limit)));
+    if (rc != cudaSuccess) return rc;
+    return cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
 }
 void text_rms_bf16(int m, const B *x, const B *gain, B *out, cudaStream_t s) {
     rms_bf16<<<m, 256, 0, s>>>(x, gain, out);

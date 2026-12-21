@@ -47,6 +47,7 @@ extern "C" {
     fn project_int8(m: i32, n: i32, k: i32, x: P, w: P, xs: P, ws: P, out: P, s: P) -> i32;
     fn cudaSetDevice(device: i32) -> i32;
     fn text_device(sm: *mut i32) -> i32;
+    fn text_cache_workspace(stream: P, device: i32, base: P, bytes: usize) -> i32;
     fn text_rms_bf16(m: i32, x: P, gain: P, out: P, s: P);
     fn text_gate_bf16(m: i32, x: P, out: P, s: P);
     fn cublasLtCreate(handle: *mut P) -> i32;
@@ -290,6 +291,8 @@ pub struct Engine {
     layers: Vec<Block>,
     ids: Device,
     capacity: usize,
+    storage: Device,
+    cached: bool,
     saved: Device,
     prefix: Vec<[u32; 2]>,
     h: Device,
@@ -453,6 +456,8 @@ impl Engine {
             norm: f.tensor("embedding_norm", &[2048]),
             ids: Device::new(size_of::<u32>() * input::words(MAX, MAX_LOGITS)),
             capacity: 0,
+            storage: Device::view(null_mut()),
+            cached: false,
             saved: Device::view(null_mut()),
             prefix: Vec::new(),
             h: Device::view(null_mut()),
@@ -727,21 +732,36 @@ impl Engine {
     }
 
     fn reserve(&mut self, m: usize) {
-        if m <= self.capacity && !(self.large_workspace() && m <= 512) {
+        let cache = m <= 512 && self.precision == Precision::Fp8
+            && self.nvfp4.is_none() && self.ram_layers == 0;
+        if m > self.capacity || (self.large_workspace() && m <= 512) {
+            self.clear_graphs();
+            if self.capacity < SETTINGS.prefix_tokens || m < self.capacity {
+                self.saved = Device::view(null_mut());
+                self.prefix.clear();
+            }
+            self.capacity = capacity(m, self.compact);
+            let sizes = workspace(self.capacity, self.tile, self.compact, self.precision);
+            self.storage = Device::view(null_mut());
+            self.storage = Device::new(sizes.iter().sum());
+        } else if cache == self.cached {
             return;
         }
-        self.clear_graphs();
-        if self.capacity < SETTINGS.prefix_tokens || m < self.capacity {
-            self.saved = Device::view(null_mut());
-            self.prefix.clear();
-        }
-        let n = capacity(m, self.compact);
-        for buf in [&mut self.h, &mut self.tmp, &mut self.wide, &mut self.q, &mut self.scale] {
-            *buf = Device::view(null_mut());
-        }
+        // Pack short graphs into the same L2 window even after a long input.
+        // Each graph captures its own offsets. Only reallocation invalidates them.
+        let n = if cache { 512 } else { self.capacity };
+        let mut bytes = 0;
         [self.h, self.tmp, self.wide, self.q, self.scale] =
-            workspace(n, self.tile, self.compact, self.precision).map(Device::new);
-        self.capacity = n;
+            workspace(n, self.tile, self.compact, self.precision).map(|size| {
+                let view = Device::view(self.storage.0.wrapping_byte_add(bytes));
+                bytes += size;
+                view
+            });
+        if cache || self.cached {
+            let window = if cache { bytes } else { 0 };
+            unsafe { check(text_cache_workspace(self.stream, SETTINGS.gpu, self.storage.0, window)) };
+        }
+        self.cached = cache;
     }
     fn suffix_start(&self, rows: usize, seqs: &[&Sequence]) -> i32 {
         // Only the final attention + convolution pair can use this shortcut.
